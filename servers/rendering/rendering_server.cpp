@@ -2053,6 +2053,24 @@ Dictionary RenderingServer::_mesh_get_surface(RID p_mesh, int p_idx) {
 	return d;
 }
 
+// (tbd: the frame profile, per pass, for scripts: game/dev/render_server.gd "profile"; free functions bound as static
+// methods, so the header (and everything including it) stays as it is)
+static void _tbd_set_frame_profiling(bool p_enable) {
+	RenderingServer::get_singleton()->set_frame_profiling_enabled(p_enable);
+}
+
+static TypedArray<Dictionary> _tbd_get_frame_profile() {
+	TypedArray<Dictionary> out;
+	for (const RenderingServerTypes::FrameProfileArea &a : RenderingServer::get_singleton()->get_frame_profile()) {
+		Dictionary d;
+		d["name"] = a.name;
+		d["gpu_msec"] = a.gpu_msec;
+		d["cpu_msec"] = a.cpu_msec;
+		out.push_back(d);
+	}
+	return out;
+}
+
 TypedArray<Dictionary> RenderingServer::_instance_geometry_get_shader_parameter_list(RID p_instance) const {
 	List<PropertyInfo> params;
 	instance_geometry_get_shader_parameter_list(p_instance, &params);
@@ -3537,6 +3555,8 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_render_loop_enabled", "enabled"), &RenderingServer::set_render_loop_enabled);
 
 	ClassDB::bind_method(D_METHOD("get_frame_setup_time_cpu"), &RenderingServer::get_frame_setup_time_cpu);
+	ClassDB::bind_static_method("RenderingServer", D_METHOD("set_frame_profiling_enabled", "enable"), &_tbd_set_frame_profiling);
+	ClassDB::bind_static_method("RenderingServer", D_METHOD("get_frame_profile"), &_tbd_get_frame_profile);
 
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "render_loop_enabled"), "set_render_loop_enabled", "is_render_loop_enabled");
 
