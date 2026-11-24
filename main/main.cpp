@@ -623,6 +623,7 @@ void Main::print_help(const char *p_binary) {
 	print_help_option("--gpu-index <device_index>", "Use a specific GPU (only available on the Forward+/Mobile renderers; run with --verbose to get a list of available devices).\n");
 	print_help_option("--text-driver <driver>", "Text driver (used for font rendering, bidirectional support and shaping).\n");
 	print_help_option("--tablet-driver <driver>", "Pen tablet input driver.\n");
+	print_help_option("--offscreen", "Render without showing a window or presenting frames (tbd patch: fast off-screen renders; read viewport textures back).\n");
 	print_help_option("--headless", "Enable headless mode (--display-driver headless --audio-driver Dummy). Useful for servers and with --script.\n");
 	print_help_option("--log-file <file>", "Write output/error log to the specified path instead of the default location defined by the project.\n");
 	print_help_option("", "<file> path should be absolute or relative to the project directory.\n");
@@ -1501,6 +1502,10 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 				OS::get_singleton()->print("Missing position argument, aborting.\n");
 				goto error;
 			}
+
+		} else if (arg == "--offscreen") { // (tbd patch) render without a visible window or presenting.
+
+			OS::get_singleton()->set_offscreen(true);
 
 		} else if (arg == "--headless") { // enable headless mode (no audio, no rendering).
 
@@ -5082,7 +5087,12 @@ bool Main::iteration() {
 								 DisplayServer::get_singleton()->has_additional_outputs()) &&
 			RenderingServer::get_singleton()->is_render_loop_enabled();
 
-	if (wants_present || has_pending_resources_for_processing) {
+	if (OS::get_singleton()->is_offscreen()) {
+		// (tbd patch) off-screen: draw every frame's viewports, never blit to a window or present (no vsync wait).
+		RenderingServer::get_singleton()->draw(false, scaled_step);
+		Engine::get_singleton()->increment_frames_drawn();
+		force_redraw_requested = false;
+	} else if (wants_present || has_pending_resources_for_processing) {
 		wants_present |= force_redraw_requested;
 		if ((!force_redraw_requested) && OS::get_singleton()->is_in_low_processor_usage_mode()) {
 			if (RenderingServer::get_singleton()->has_changed()) {

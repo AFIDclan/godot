@@ -82,6 +82,7 @@ private:
 	List<String> _user_args;
 	bool _keep_screen_on = true; // set default value to true, because this had been true before godot 2.0.
 	bool low_processor_usage_mode = false;
+	bool offscreen = false; // (tbd patch) --offscreen: render without showing a window or presenting
 	int low_processor_usage_mode_sleep_usec = 10000;
 	bool _delta_smoothing_enabled = false;
 	bool _verbose_stdout = false;
@@ -284,6 +285,10 @@ public:
 	virtual bool is_userfs_persistent() const { return true; }
 
 	bool is_stdout_verbose() const;
+	// (tbd patch) --offscreen: the main window is never shown and frames are rendered without presenting (fast
+	// off-screen renders for tools: viewport textures are still drawn and can be read back).
+	void set_offscreen(bool p_enabled) { offscreen = p_enabled; }
+	bool is_offscreen() const { return offscreen; }
 	bool is_stdout_debug_enabled() const;
 
 	bool is_stdout_enabled() const;

@@ -1955,6 +1955,10 @@ void DisplayServerWindows::show_window(DisplayServerEnums::WindowID p_id) {
 	}
 	wd.initialized = true;
 
+	if (OS::get_singleton()->is_offscreen()) {
+		return; // (tbd patch) --offscreen: the window exists (its size sets the viewports') but is never shown.
+	}
+
 	if (wd.maximized) {
 		ShowWindow(wd.hWnd, SW_SHOWMAXIMIZED);
 		SetForegroundWindow(wd.hWnd); // Slightly higher priority.
