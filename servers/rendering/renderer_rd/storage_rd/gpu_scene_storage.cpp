@@ -43,6 +43,8 @@ void GPUSceneStorage::_ensure_shader() {
 	modes.push_back("\n#define MODE_EMIT\n");
 	modes.push_back("\n#define MODE_WRITE\n");
 	modes.push_back("\n#define MODE_GEN_EMIT\n");
+	modes.push_back("\n#define MODE_BOUNDS\n");
+	modes.push_back("\n#define MODE_CHUNKS\n");
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	for (int i = 0; i < MODE_MAX; i++) {
@@ -90,7 +92,8 @@ void GPUSceneStorage::scene_free(RID p_rid) {
 	}
 	RID *bufs[] = { &s->b_instances, &s->b_archetypes, &s->b_levels, &s->b_draws, &s->b_pieces, &s->b_groups, &s->b_batches,
 		&s->b_views, &s->b_counts, &s->b_segments, &s->b_commands, &s->b_draw_counts, &s->b_output, &s->b_stats, &s->b_occ,
-		&s->b_hzb, &s->b_stamps, &s->b_picks, &s->b_gen_counts };
+		&s->b_hzb, &s->b_stamps, &s->b_picks, &s->b_gen_counts,
+		&s->b_chunks, &s->b_chunk_vis, &s->b_dirty };
 	for (Generator &g : s->generators) {
 		if (g.shader.is_valid()) {
 			RD::get_singleton()->free_rid(g.shader);
@@ -230,6 +233,11 @@ void GPUSceneStorage::scene_set_archetypes(RID p_scene, const Vector<float> &p_s
 	s->b_levels = _storage(ld);
 	s->b_draws = _storage(dd);
 	s->sets_dirty = true;
+	s->dirty_chunks.clear();
+	for (uint32_t c = 0; c < s->dirty_mark.size(); c++) {
+		s->dirty_mark[c] = 1;
+		s->dirty_chunks.push_back(c);
+	}
 }
 
 void GPUSceneStorage::scene_set_instances(RID p_scene, int p_first, const Vector<float> &p_data, const Vector<int32_t> &p_meta) {
@@ -268,6 +276,16 @@ void GPUSceneStorage::scene_set_instances(RID p_scene, int p_first, const Vector
 	}
 	rd->buffer_update(s->b_instances, (uint32_t)p_first * INSTANCE_BYTES, d.size(), d.ptr());
 	s->instance_count = MAX(s->instance_count, need);
+	// (their chunks re-bounded before the next selection)
+	for (uint32_t c = (uint32_t)p_first / CHUNK; c <= (need - 1) / CHUNK; c++) {
+		while (c >= s->dirty_mark.size()) {
+			s->dirty_mark.push_back(0);
+		}
+		if (!s->dirty_mark[c]) {
+			s->dirty_mark[c] = 1;
+			s->dirty_chunks.push_back(c);
+		}
+	}
 }
 
 void GPUSceneStorage::scene_set_instance_count(RID p_scene, int p_count) {
@@ -708,11 +726,30 @@ void GPUSceneStorage::_update_sets(Scene *s) {
 	if (s->b_gen_counts.is_null()) {
 		s->b_gen_counts = _storage(Vector<uint8_t>(), 16, true);
 	}
-	RID bufs[19] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
+	{
+		const uint32_t need = MAX(1u, (s->instance_capacity + CHUNK - 1) / CHUNK);
+		if (s->b_chunks.is_null() || s->chunk_capacity < need) {
+			_free_buffer(s->b_chunks);
+			_free_buffer(s->b_chunk_vis);
+			_free_buffer(s->b_dirty);
+			s->chunk_capacity = need;
+			s->b_chunks = _storage(Vector<uint8_t>(), need * 32);
+			s->b_chunk_vis = _storage(Vector<uint8_t>(), need * 4);
+			s->b_dirty = _storage(Vector<uint8_t>(), need * 4);
+			// (every chunk re-bounded: the new buffer holds none)
+			s->dirty_chunks.clear();
+			s->dirty_mark.resize(need);
+			for (uint32_t c = 0; c < need; c++) {
+				s->dirty_mark[c] = 1;
+				s->dirty_chunks.push_back(c);
+			}
+		}
+	}
+	RID bufs[22] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
 		s->b_counts, s->b_segments, s->b_commands, s->b_draw_counts, s->b_output, s->b_stats, s->b_occ, s->b_hzb, s->b_stamps,
-		s->b_picks, s->b_gen_counts };
+		s->b_picks, s->b_gen_counts, s->b_chunks, s->b_chunk_vis, s->b_dirty };
 	Vector<RD::Uniform> uniforms;
-	for (int i = 0; i < 19; i++) {
+	for (int i = 0; i < 22; i++) {
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 		u.binding = i;
@@ -748,8 +785,8 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, c
 				}
 			}
 		}
-		if (s->stamp_capacity < s->instance_capacity) {
-			s->sets_dirty = true; // (the per-instance stamps grow with the instances)
+		if (s->stamp_capacity < s->instance_capacity || s->chunk_capacity * CHUNK < s->instance_capacity) {
+			s->sets_dirty = true; // (the per-instance stamps and the chunks grow with the instances)
 		}
 		// the camera's occlusion buffer: grown if need be before the sets are made
 		uint32_t occ_mips = 0;
@@ -840,6 +877,15 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, c
 		const uint32_t segs = nv * s->batches.size();
 		const uint32_t groups_inst = (s->instance_count + 63) / 64;
 
+		// (the chunks to re-bound, listed for MODE_BOUNDS)
+		const uint32_t n_dirty = s->dirty_chunks.size();
+		if (n_dirty) {
+			rd->buffer_update(s->b_dirty, 0, n_dirty * 4, s->dirty_chunks.ptr());
+			for (uint32_t c : s->dirty_chunks) {
+				s->dirty_mark[c] = 0;
+			}
+			s->dirty_chunks.clear();
+		}
 		// (the generators made ready and their counters cleared before the list: no buffer work inside it)
 		bool gens_on = s->generators.size() && !p_views[0].shadow;
 		if (gens_on) {
@@ -849,6 +895,23 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, c
 			}
 		}
 		RD::ComputeListID cl = rd->compute_list_begin();
+		{
+			const uint32_t n_chunks = (s->instance_count + CHUNK - 1) / CHUNK;
+			PushConstant cp = pc;
+			if (n_dirty) {
+				cp.pad0 = n_dirty;
+				rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_BOUNDS]);
+				rd->compute_list_bind_uniform_set(cl, s->uniform_sets[MODE_BOUNDS], 0);
+				rd->compute_list_set_push_constant(cl, &cp, sizeof(PushConstant));
+				rd->compute_list_dispatch(cl, (n_dirty + 63) / 64, 1, 1);
+				rd->compute_list_add_barrier(cl);
+			}
+			rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_CHUNKS]);
+			rd->compute_list_bind_uniform_set(cl, s->uniform_sets[MODE_CHUNKS], 0);
+			rd->compute_list_set_push_constant(cl, &cp, sizeof(PushConstant));
+			rd->compute_list_dispatch(cl, (n_chunks + 63) / 64, 1, 1);
+			rd->compute_list_add_barrier(cl);
+		}
 		struct Step {
 			Mode mode;
 			uint32_t groups;

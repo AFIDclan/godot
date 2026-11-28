@@ -15,6 +15,8 @@
 
 #if defined(MODE_GEN_EMIT)
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+#elif defined(MODE_BOUNDS) || defined(MODE_CHUNKS)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #elif defined(MODE_SCAN) || defined(MODE_TOP) || defined(MODE_EMIT)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #else
@@ -190,6 +192,35 @@ layout(set = 0, binding = 18, std430) restrict buffer GenCounts {
 }
 gen_counts;
 
+#define CHUNK 256u
+
+// per chunk (CHUNK consecutive instances): a sphere round all of them, the farthest drawn (the largest error of their
+// "gone" levels x scale: 1e30 if any never goes), 0, 0
+struct Chunk {
+	vec4 sphere;
+	float gone;
+	uint live;
+	uint pad0;
+	uint pad1;
+};
+
+layout(set = 0, binding = 19, std430) restrict buffer Chunks {
+	Chunk data[];
+}
+chunks;
+
+// per chunk: the views wanting it this frame (MODE_CHUNKS; a bit a view)
+layout(set = 0, binding = 20, std430) restrict buffer ChunkVis {
+	uint data[];
+}
+chunk_vis;
+
+// the chunks to re-bound (MODE_BOUNDS: params.pad0 of them)
+layout(set = 0, binding = 21, std430) restrict readonly buffer Dirty {
+	uint data[];
+}
+dirty;
+
 layout(push_constant, std430) uniform Params {
 	uint instance_count;
 	uint view_count;
@@ -200,7 +231,7 @@ layout(push_constant, std430) uniform Params {
 	uint frame;
 	uint occlusion; // mips in the occlusion buffer (0: none)
 	uint view_mask; // the views any batch draws in (the rest aren't picked for at all)
-	uint pad0;
+	uint pad0;      // (MODE_BOUNDS: the dirty chunks)
 	uint pad1;
 	uint pad2;
 }
@@ -337,6 +368,11 @@ void main() {
 	}
 #else
 	uvec2 pk = uvec2(0u);
+	uint want = chunk_vis.data[i / CHUNK];
+	if (want == 0u) {
+		picks.data[i] = uvec2(0u);
+		return; // (no view wants its chunk: its instance isn't even read)
+	}
 #endif
 	Instance inst = instances.data[i];
 	if ((inst.flags & FLAG_DISABLED) != 0u) {
@@ -358,6 +394,9 @@ void main() {
 			continue;
 		}
 #ifdef MODE_COUNT
+		if ((want & (1u << vi)) == 0u) {
+			continue;
+		}
 		int l = pick(inst, a, vi, c, r, s);
 		if (l < 0) {
 			continue;
@@ -575,6 +614,111 @@ void main() {
 	commands.data[slot * 5u + 3u] = uint(p.vertex_offset);
 	commands.data[slot * 5u + 4u] = params.frame;
 	draw_counts.data[params.occlusion] = n > 0u ? 1u : 0u;
+}
+
+#endif
+
+#if defined(MODE_BOUNDS) || defined(MODE_CHUNKS)
+
+// an instance's world sphere (as MODE_COUNT works it out) and its scale
+vec4 inst_sphere(Instance inst, Archetype a, out float s) {
+	vec3 c = vec3(dot(inst.xf[0], vec4(a.sphere.xyz, 1.0)), dot(inst.xf[1], vec4(a.sphere.xyz, 1.0)), dot(inst.xf[2], vec4(a.sphere.xyz, 1.0)));
+	vec3 bx = vec3(inst.xf[0].x, inst.xf[1].x, inst.xf[2].x);
+	vec3 by = vec3(inst.xf[0].y, inst.xf[1].y, inst.xf[2].y);
+	vec3 bz = vec3(inst.xf[0].z, inst.xf[1].z, inst.xf[2].z);
+	s = sqrt(max(dot(bx, bx), max(dot(by, by), dot(bz, bz))));
+	return vec4(c, a.sphere.w * s);
+}
+
+#endif
+
+#ifdef MODE_BOUNDS
+
+// A changed chunk's bounds: the mean of its live instances' centres, the radius round them all, the farthest drawn.
+void main() {
+	uint k = gl_GlobalInvocationID.x;
+	if (k >= params.pad0) {
+		return;
+	}
+	uint c = dirty.data[k];
+	uint i0 = c * CHUNK, i1 = min(i0 + CHUNK, params.instance_count);
+	vec3 sum = vec3(0.0);
+	uint live = 0u;
+	for (uint i = i0; i < i1; i++) {
+		Instance inst = instances.data[i];
+		if ((inst.flags & FLAG_DISABLED) != 0u) {
+			continue;
+		}
+		float s;
+		sum += inst_sphere(inst, archetypes.data[inst.archetype], s).xyz;
+		live++;
+	}
+	Chunk ch;
+	ch.sphere = vec4(0.0);
+	ch.gone = 0.0;
+	ch.live = live;
+	ch.pad0 = 0u;
+	ch.pad1 = 0u;
+	if (live > 0u) {
+		vec3 cen = sum / float(live);
+		float r = 0.0, gone = 0.0;
+		for (uint i = i0; i < i1; i++) {
+			Instance inst = instances.data[i];
+			if ((inst.flags & FLAG_DISABLED) != 0u) {
+				continue;
+			}
+			Archetype a = archetypes.data[inst.archetype];
+			float s;
+			vec4 sp = inst_sphere(inst, a, s);
+			r = max(r, distance(cen, sp.xyz) + sp.w);
+			// (its last level draws nothing: it is gone past that error; else never)
+			Level last = levels.data[a.first_level + a.level_count - 1u];
+			gone = max(gone, (last.draw_count == 0u && a.level_count > 1u) ? last.error * s : 1e30);
+		}
+		ch.sphere = vec4(cen, r);
+		ch.gone = gone;
+	}
+	chunks.data[c] = ch;
+}
+
+#endif
+
+#ifdef MODE_CHUNKS
+
+// Each chunk against every view: in its frustum, and not all gone at its nearest.
+void main() {
+	uint c = gl_GlobalInvocationID.x;
+	uint n = (params.instance_count + CHUNK - 1u) / CHUNK;
+	if (c >= n) {
+		return;
+	}
+	Chunk ch = chunks.data[c];
+	uint want = 0u;
+	if (ch.live > 0u) {
+		for (uint vi = 0u; vi < params.view_count; vi++) {
+			if ((params.view_mask & (1u << vi)) == 0u) {
+				continue;
+			}
+			View v = views.data[vi];
+			bool in_view = true;
+			uint np = uint(v.lod.z);
+			for (uint k = 0u; k < np; k++) {
+				if (dot(v.planes[k].xyz, ch.sphere.xyz) - v.planes[k].w > ch.sphere.w) {
+					in_view = false;
+					break;
+				}
+			}
+			if (!in_view) {
+				continue;
+			}
+			float scale = v.eye.w > 0.5 ? v.lod.x : v.lod.x / max(distance(v.eye.xyz, ch.sphere.xyz) - ch.sphere.w, 0.05);
+			if (ch.gone < 1e29 && ch.gone * scale <= v.lod.y) {
+				continue; // (every instance in it gone at this distance)
+			}
+			want |= 1u << vi;
+		}
+	}
+	chunk_vis.data[c] = want;
 }
 
 #endif

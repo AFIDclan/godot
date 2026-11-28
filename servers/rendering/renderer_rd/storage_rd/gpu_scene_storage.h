@@ -39,6 +39,7 @@ public:
 	enum {
 		MAX_VIEWS = 16,
 		INSTANCE_BYTES = 80,
+		CHUNK = 256,
 		OUTPUT_BYTES = 64,
 		COMMAND_BYTES = 20,
 	};
@@ -76,6 +77,8 @@ private:
 		MODE_EMIT,
 		MODE_WRITE,
 		MODE_GEN_EMIT,
+		MODE_BOUNDS,
+		MODE_CHUNKS,
 		MODE_MAX
 	};
 
@@ -163,6 +166,12 @@ private:
 		RID b_occ, b_hzb, b_stamps, b_picks;
 		LocalVector<Generator> generators;
 		RID b_gen_counts;
+		// the chunks (CHUNK instances each): bounds (sphere, the farthest drawn), each frame's views wanting them, the
+		// chunks to re-bound
+		RID b_chunks, b_chunk_vis, b_dirty;
+		uint32_t chunk_capacity = 0;
+		LocalVector<uint32_t> dirty_chunks;
+		LocalVector<uint8_t> dirty_mark;
 		uint32_t gen_total = 0; // (the output slots the generators own, past output_capacity)
 		uint32_t hzb_capacity = 0;
 		uint32_t stamp_capacity = 0;
