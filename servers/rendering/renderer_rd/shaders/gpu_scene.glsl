@@ -13,7 +13,9 @@
 //   MODE_EMIT   a workgroup per segment: its compacted indirect commands, their count, each piece's write cursor
 //   MODE_WRITE  a thread per instance: the same choices again, written out (transform x the level's local, custom)
 
-#if defined(MODE_SCAN) || defined(MODE_TOP) || defined(MODE_EMIT)
+#if defined(MODE_GEN_EMIT)
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+#elif defined(MODE_SCAN) || defined(MODE_TOP) || defined(MODE_EMIT)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #else
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -181,6 +183,12 @@ layout(set = 0, binding = 17, std430) restrict buffer Picks {
 	uvec2 data[];
 }
 picks;
+
+// per generator: the instances it emitted this frame (MODE_GEN_EMIT)
+layout(set = 0, binding = 18, std430) restrict buffer GenCounts {
+	uint data[];
+}
+gen_counts;
 
 layout(push_constant, std430) uniform Params {
 	uint instance_count;
@@ -547,6 +555,26 @@ void main() {
 	for (uint k = carry_nz + t; k < bt.piece_count; k += 256u) {
 		commands.data[(base + k) * 5u + 1u] = 0u;
 	}
+}
+
+#endif
+
+#ifdef MODE_GEN_EMIT
+
+// A generator's command for the camera's view (view 0): its batch's first command, as many instances as it emitted
+// (fields: instance_count the counter, capacity its region's size, group_count the global piece, frame its region's
+// first slot, occlusion its batch).
+void main() {
+	uint g = params.group_count;
+	uint n = min(gen_counts.data[params.instance_count], params.capacity);
+	Piece p = pieces.data[g];
+	uint slot = batches.data[params.occlusion].first_piece; // (view 0's range of its batch)
+	commands.data[slot * 5u + 0u] = p.index_count;
+	commands.data[slot * 5u + 1u] = n;
+	commands.data[slot * 5u + 2u] = p.first_index;
+	commands.data[slot * 5u + 3u] = uint(p.vertex_offset);
+	commands.data[slot * 5u + 4u] = params.frame;
+	draw_counts.data[params.occlusion] = n > 0u ? 1u : 0u;
 }
 
 #endif

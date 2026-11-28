@@ -4,7 +4,9 @@
 #include "gpu_scene_storage.h"
 
 #include "core/object/callable_mp.h"
+#include "material_storage.h"
 #include "mesh_storage.h"
+#include "texture_storage.h"
 
 using namespace RendererRD;
 
@@ -40,6 +42,7 @@ void GPUSceneStorage::_ensure_shader() {
 	modes.push_back("\n#define MODE_TOP\n");
 	modes.push_back("\n#define MODE_EMIT\n");
 	modes.push_back("\n#define MODE_WRITE\n");
+	modes.push_back("\n#define MODE_GEN_EMIT\n");
 	shader.initialize(modes);
 	shader_version = shader.version_create();
 	for (int i = 0; i < MODE_MAX; i++) {
@@ -87,7 +90,13 @@ void GPUSceneStorage::scene_free(RID p_rid) {
 	}
 	RID *bufs[] = { &s->b_instances, &s->b_archetypes, &s->b_levels, &s->b_draws, &s->b_pieces, &s->b_groups, &s->b_batches,
 		&s->b_views, &s->b_counts, &s->b_segments, &s->b_commands, &s->b_draw_counts, &s->b_output, &s->b_stats, &s->b_occ,
-		&s->b_hzb, &s->b_stamps, &s->b_picks };
+		&s->b_hzb, &s->b_stamps, &s->b_picks, &s->b_gen_counts };
+	for (Generator &g : s->generators) {
+		if (g.shader.is_valid()) {
+			RD::get_singleton()->free_rid(g.shader);
+		}
+		_free_buffer(g.b_params);
+	}
 	for (RID *b : bufs) {
 		_free_buffer(*b); // (the uniform sets go with them)
 	}
@@ -298,8 +307,19 @@ void GPUSceneStorage::scene_set_capacity(RID p_scene, int p_instances) {
 		return;
 	}
 	s->output_capacity = cap;
+	_realloc_output(s, p_scene);
+}
+
+void GPUSceneStorage::_realloc_output(Scene *s, RID p_scene) {
+	// the selection's slots, then each generator's region
+	s->gen_total = 0;
+	for (Generator &g : s->generators) {
+		g.base = s->output_capacity + s->gen_total;
+		s->gen_total += g.capacity;
+		g.dirty = true;
+	}
 	_free_buffer(s->b_output);
-	s->b_output = _storage(Vector<uint8_t>(), cap * OUTPUT_BYTES);
+	s->b_output = _storage(Vector<uint8_t>(), (s->output_capacity + s->gen_total) * OUTPUT_BYTES);
 	MeshStorage *ms = MeshStorage::get_singleton();
 	for (uint32_t i = 0; i < s->batches.size(); i++) {
 		if (ms->owns_multimesh(s->batches[i].multimesh)) {
@@ -307,6 +327,209 @@ void GPUSceneStorage::scene_set_capacity(RID p_scene, int p_instances) {
 		}
 	}
 	s->sets_dirty = true;
+}
+
+String GPUSceneStorage::gen_header(int p_textures) {
+	// (what every generator's source can use: the views, the output, its counter and params, its textures, gen_emit)
+	String h = R"(#version 450
+#define MAX_VIEWS 16
+struct View {
+	vec4 planes[6];
+	vec4 eye;   // xyz eye, w: 1 orthographic
+	vec4 lod;   // x pixels a metre at unit distance, y the error threshold (pixels), z planes used
+	vec4 pad;
+};
+layout(set = 0, binding = 0, std430) restrict readonly buffer Views { View data[]; } views;
+layout(set = 0, binding = 1, std430) restrict writeonly buffer Output { vec4 data[]; } outputs;
+layout(set = 0, binding = 2, std430) restrict buffer Counters { uint data[]; } counters;
+layout(set = 0, binding = 3, std430) restrict readonly buffer Params { vec4 data[]; } params;
+layout(push_constant, std430) uniform Gen {
+	uint view;      // the view generated for (0: the camera)
+	uint base;      // the first output slot
+	uint capacity;  // slots
+	uint counter;   // its counter
+	uint frame;
+	uint pad0;
+	uint pad1;
+	uint pad2;
+} gen;
+// one instance out: the transform's rows (a MultiMesh's layout) and custom data; false: the region is full
+bool gen_emit(vec4 r0, vec4 r1, vec4 r2, vec4 custom) {
+	uint slot = atomicAdd(counters.data[gen.counter], 1u);
+	if (slot >= gen.capacity) {
+		return false;
+	}
+	uint o = (gen.base + slot) * 4u;
+	outputs.data[o + 0u] = r0;
+	outputs.data[o + 1u] = r1;
+	outputs.data[o + 2u] = r2;
+	outputs.data[o + 3u] = custom;
+	return true;
+}
+// whether a sphere is in the view's frustum
+bool gen_in_view(View v, vec3 c, float r) {
+	uint n = uint(v.lod.z);
+	for (uint i = 0u; i < n; i++) {
+		if (dot(v.planes[i].xyz, c) - v.planes[i].w > r) {
+			return false;
+		}
+	}
+	return true;
+}
+)";
+	for (int i = 0; i < p_textures; i++) {
+		h += vformat("layout(set = 1, binding = %d) uniform sampler2D gen_tex%d;\n", i, i);
+	}
+	h += "#line 1\n";
+	return h;
+}
+
+bool GPUSceneStorage::_gen_prepare(Scene *s, Generator &g) {
+	RD *rd = RD::get_singleton();
+	if (!g.has_inputs) {
+		return false;
+	}
+	if (g.dirty) {
+		g.dirty = false;
+		if (g.pipeline.is_valid()) {
+			rd->free_rid(g.shader); // (its pipeline and sets go with it)
+			g.pipeline = RID();
+			g.shader = RID();
+			g.set0 = RID();
+			g.set1 = RID();
+		}
+		g.error = "";
+		const String src = gen_header(g.textures.size()) + g.source;
+		String err;
+		Vector<uint8_t> spirv = rd->shader_compile_spirv_from_source(RD::SHADER_STAGE_COMPUTE, src, RD::SHADER_LANGUAGE_GLSL, &err, false);
+		if (spirv.is_empty()) {
+			g.error = err;
+			ERR_PRINT("GPU scene generator: the source didn't compile:\n" + err);
+			return false;
+		}
+		Vector<RD::ShaderStageSPIRVData> stages;
+		RD::ShaderStageSPIRVData sd;
+		sd.shader_stage = RD::SHADER_STAGE_COMPUTE;
+		sd.spirv = spirv;
+		stages.push_back(sd);
+		g.shader = rd->shader_create_from_spirv(stages, "GPU scene generator");
+		if (g.shader.is_null()) {
+			g.error = "shader_create_from_spirv failed";
+			return false;
+		}
+		g.pipeline = rd->compute_pipeline_create(g.shader);
+		Vector<uint8_t> pd;
+		pd.resize(MAX(16, ((g.params.size() * 4 + 15) / 16) * 16));
+		memset(pd.ptrw(), 0, pd.size());
+		if (g.params.size()) {
+			memcpy(pd.ptrw(), g.params.ptr(), g.params.size() * 4);
+		}
+		_free_buffer(g.b_params);
+		g.b_params = _storage(pd);
+		g.params_bytes = pd.size();
+	}
+	if (g.pipeline.is_null()) {
+		return false;
+	}
+	if (g.set0.is_null() || !rd->uniform_set_is_valid(g.set0)) {
+		RID bufs[4] = { s->b_views, s->b_output, s->b_gen_counts, g.b_params };
+		Vector<RD::Uniform> u0;
+		for (int i = 0; i < 4; i++) {
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+			u.binding = i;
+			u.append_id(bufs[i]);
+			u0.push_back(u);
+		}
+		g.set0 = rd->uniform_set_create(u0, g.shader, 0);
+	}
+	if (g.textures.size() && (g.set1.is_null() || !rd->uniform_set_is_valid(g.set1))) {
+		TextureStorage *ts = TextureStorage::get_singleton();
+		RID samp = MaterialStorage::get_singleton()->samplers_rd_get_default().get_sampler(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		Vector<RD::Uniform> u1;
+		for (uint32_t i = 0; i < g.textures.size(); i++) {
+			RID t = ts->texture_get_rd_texture(g.textures[i]);
+			if (t.is_null()) {
+				return false; // (not uploaded yet)
+			}
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE;
+			u.binding = i;
+			u.append_id(samp);
+			u.append_id(t);
+			u1.push_back(u);
+		}
+		g.set1 = rd->uniform_set_create(u1, g.shader, 1);
+	}
+	return g.set0.is_valid();
+}
+
+int GPUSceneStorage::scene_add_generator(RID p_scene, int p_batch, int p_piece, const String &p_source, int p_capacity) {
+	Scene *s = scene_owner.get_or_null(p_scene);
+	ERR_FAIL_NULL_V(s, -1);
+	ERR_FAIL_INDEX_V(p_batch, (int)s->batches.size(), -1);
+	ERR_FAIL_INDEX_V(p_piece, (int)s->batches[p_batch].piece_count, -1);
+	Generator g;
+	g.batch = p_batch;
+	g.piece = p_piece;
+	g.capacity = (uint32_t)MAX(p_capacity, 64);
+	g.source = p_source;
+	s->generators.push_back(g);
+	_free_buffer(s->b_gen_counts);
+	s->b_gen_counts = _storage(Vector<uint8_t>(), MAX(1u, s->generators.size()) * 4, true);
+	_realloc_output(s, p_scene);
+	return (int)s->generators.size() - 1;
+}
+
+void GPUSceneStorage::scene_set_generator_source(RID p_scene, int p_generator, const String &p_source) {
+	Scene *s = scene_owner.get_or_null(p_scene);
+	ERR_FAIL_NULL(s);
+	ERR_FAIL_INDEX(p_generator, (int)s->generators.size());
+	s->generators[p_generator].source = p_source;
+	s->generators[p_generator].dirty = true;
+}
+
+void GPUSceneStorage::scene_set_generator_inputs(RID p_scene, int p_generator, const TypedArray<RID> &p_textures, const Vector<float> &p_params, const Vector2i &p_groups) {
+	Scene *s = scene_owner.get_or_null(p_scene);
+	ERR_FAIL_NULL(s);
+	ERR_FAIL_INDEX(p_generator, (int)s->generators.size());
+	Generator &g = s->generators[p_generator];
+	const bool tex_changed = (int)g.textures.size() != p_textures.size();
+	g.textures.clear();
+	for (int i = 0; i < p_textures.size(); i++) {
+		g.textures.push_back(p_textures[i]);
+	}
+	g.params = p_params;
+	g.has_inputs = true;
+	g.groups_x = (uint32_t)MAX(p_groups.x, 1);
+	g.groups_y = (uint32_t)MAX(p_groups.y, 1);
+	if (tex_changed) {
+		g.dirty = true; // (the header declares its textures)
+	} else {
+		g.set1 = RID();
+		if (g.b_params.is_valid() && (uint32_t)g.params.size() * 4 <= g.params_bytes) {
+			RD::get_singleton()->buffer_update(g.b_params, 0, g.params.size() * 4, g.params.ptr());
+		} else {
+			g.dirty = true;
+		}
+	}
+}
+
+static void _gpu_scene_gen_counts_arrived(const Vector<uint8_t> &p_data, RID p_scene) {
+	GPUSceneStorage *st = GPUSceneStorage::get_singleton();
+	if (st) {
+		st->gen_counts_arrived(p_data, p_scene);
+	}
+}
+
+void GPUSceneStorage::gen_counts_arrived(const Vector<uint8_t> &p_data, RID p_scene) {
+	Scene *s = scene_owner.get_or_null(p_scene);
+	if (!s) {
+		return;
+	}
+	for (uint32_t i = 0; i < s->generators.size() && (i + 1) * 4 <= (uint32_t)p_data.size(); i++) {
+		s->generators[i].last_count = ((const uint32_t *)p_data.ptr())[i];
+	}
 }
 
 void GPUSceneStorage::scene_set_params(RID p_scene, float p_lod_px, float p_shadow_lod_px) {
@@ -380,6 +603,15 @@ Dictionary GPUSceneStorage::scene_get_stats(RID p_scene) const {
 		hv.push_back(e);
 	}
 	d["heavy_view0"] = hv;
+	Array gens;
+	for (const Generator &g : s->generators) {
+		Dictionary e;
+		e["count"] = g.last_count;
+		e["capacity"] = g.capacity;
+		e["error"] = g.error;
+		gens.push_back(e);
+	}
+	d["generators"] = gens;
 	d["frame"] = s->stats_frame;
 	return d;
 }
@@ -473,11 +705,14 @@ void GPUSceneStorage::_update_sets(Scene *s) {
 		s->b_stamps = _storage(Vector<uint8_t>(), s->stamp_capacity * 4);
 		s->b_picks = _storage(Vector<uint8_t>(), s->stamp_capacity * 8);
 	}
-	RID bufs[18] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
+	if (s->b_gen_counts.is_null()) {
+		s->b_gen_counts = _storage(Vector<uint8_t>(), 16, true);
+	}
+	RID bufs[19] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
 		s->b_counts, s->b_segments, s->b_commands, s->b_draw_counts, s->b_output, s->b_stats, s->b_occ, s->b_hzb, s->b_stamps,
-		s->b_picks };
+		s->b_picks, s->b_gen_counts };
 	Vector<RD::Uniform> uniforms;
-	for (int i = 0; i < 18; i++) {
+	for (int i = 0; i < 19; i++) {
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 		u.binding = i;
@@ -605,6 +840,14 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, c
 		const uint32_t segs = nv * s->batches.size();
 		const uint32_t groups_inst = (s->instance_count + 63) / 64;
 
+		// (the generators made ready and their counters cleared before the list: no buffer work inside it)
+		bool gens_on = s->generators.size() && !p_views[0].shadow;
+		if (gens_on) {
+			rd->buffer_clear(s->b_gen_counts, 0, ((s->generators.size() * 4) + 15u) & ~15u);
+			for (Generator &g : s->generators) {
+				g.ready = _gen_prepare(s, g);
+			}
+		}
 		RD::ComputeListID cl = rd->compute_list_begin();
 		struct Step {
 			Mode mode;
@@ -625,6 +868,50 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, c
 			}
 			rd->compute_list_dispatch(cl, gx, gy, 1);
 		}
+		// the generators: the camera's view (view 0), each into its own region, then its batch's command from its count
+		bool any_gen = false;
+		if (gens_on) {
+			for (Generator &g : s->generators) {
+				if (!g.ready) {
+					continue;
+				}
+				if (!any_gen) {
+					rd->compute_list_add_barrier(cl);
+					any_gen = true;
+				}
+				struct GenPush {
+					uint32_t view, base, capacity, counter, frame, pad0, pad1, pad2;
+				} gp = { 0, g.base, g.capacity, (uint32_t)(&g - s->generators.ptr()), (uint32_t)s->frames, 0, 0, 0 };
+				rd->compute_list_bind_compute_pipeline(cl, g.pipeline);
+				rd->compute_list_bind_uniform_set(cl, g.set0, 0);
+				if (g.set1.is_valid()) {
+					rd->compute_list_bind_uniform_set(cl, g.set1, 1);
+				}
+				rd->compute_list_set_push_constant(cl, &gp, sizeof(GenPush));
+				rd->compute_list_dispatch(cl, g.groups_x, g.groups_y, 1);
+			}
+			if (any_gen) {
+				rd->compute_list_add_barrier(cl);
+				for (uint32_t gi = 0; gi < s->generators.size(); gi++) {
+					const Generator &g = s->generators[gi];
+					if (!g.ready) {
+						continue;
+					}
+					// (MODE_GEN_EMIT reads its fields from the push constant: instance_count the counter, capacity the
+					// region's size, group_count the global piece, frame the region's first slot, occlusion the batch)
+					PushConstant ge = pc;
+					ge.instance_count = gi;
+					ge.capacity = g.capacity;
+					ge.group_count = s->batches[g.batch].first_piece + g.piece;
+					ge.frame = g.base;
+					ge.occlusion = g.batch;
+					rd->compute_list_bind_compute_pipeline(cl, pipelines[MODE_GEN_EMIT]);
+					rd->compute_list_bind_uniform_set(cl, s->uniform_sets[MODE_GEN_EMIT], 0);
+					rd->compute_list_set_push_constant(cl, &ge, sizeof(PushConstant));
+					rd->compute_list_dispatch(cl, 1, 1, 1);
+				}
+			}
+		}
 		rd->compute_list_end();
 		s->last_view_count = nv;
 		s->frames++;
@@ -633,6 +920,9 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, c
 			rd->buffer_get_data_async(s->b_stats, callable_mp_static(&_gpu_scene_stats_arrived).bind(rid));
 			rd->buffer_get_data_async(s->b_segments, callable_mp_static(&_gpu_scene_segments_arrived).bind(rid), 0, s->batches.size() * 16);
 			rd->buffer_get_data_async(s->b_commands, callable_mp_static(&_gpu_scene_commands_arrived).bind(rid), 0, s->piece_total * COMMAND_BYTES);
+			if (s->generators.size()) {
+				rd->buffer_get_data_async(s->b_gen_counts, callable_mp_static(&_gpu_scene_gen_counts_arrived).bind(rid), 0, ((s->generators.size() * 4) + 15u) & ~15u);
+			}
 		}
 	}
 }

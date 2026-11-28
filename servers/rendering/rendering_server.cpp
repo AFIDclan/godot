@@ -2515,6 +2515,9 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_instance_count", "scene", "count"), &RenderingServer::gpu_scene_set_instance_count);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_groups", "scene", "data", "parents"), &RenderingServer::gpu_scene_set_groups);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_capacity", "scene", "instances"), &RenderingServer::gpu_scene_set_capacity);
+	ClassDB::bind_method(D_METHOD("gpu_scene_add_generator", "scene", "batch", "piece", "source", "capacity"), &RenderingServer::gpu_scene_add_generator);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_generator_source", "scene", "generator", "source"), &RenderingServer::gpu_scene_set_generator_source);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_generator_inputs", "scene", "generator", "textures", "params", "groups"), &RenderingServer::gpu_scene_set_generator_inputs);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_params", "scene", "lod_px", "shadow_lod_px"), &RenderingServer::gpu_scene_set_params);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_enabled", "scene", "enabled"), &RenderingServer::gpu_scene_set_enabled);
 	ClassDB::bind_method(D_METHOD("gpu_scene_get_stats", "scene"), &RenderingServer::gpu_scene_get_stats);

@@ -706,6 +706,9 @@ public:
 	virtual void gpu_scene_set_instance_count(RID p_scene, int p_count) override { gpu_scene->scene_set_instance_count(p_scene, p_count); }
 	virtual void gpu_scene_set_groups(RID p_scene, const Vector<float> &p_data, const Vector<int32_t> &p_parents) override { gpu_scene->scene_set_groups(p_scene, p_data, p_parents); }
 	virtual void gpu_scene_set_capacity(RID p_scene, int p_instances) override { gpu_scene->scene_set_capacity(p_scene, p_instances); }
+	virtual int gpu_scene_add_generator(RID p_scene, int p_batch, int p_piece, const String &p_source, int p_capacity) override { return gpu_scene->scene_add_generator(p_scene, p_batch, p_piece, p_source, p_capacity); }
+	virtual void gpu_scene_set_generator_source(RID p_scene, int p_generator, const String &p_source) override { gpu_scene->scene_set_generator_source(p_scene, p_generator, p_source); }
+	virtual void gpu_scene_set_generator_inputs(RID p_scene, int p_generator, const TypedArray<RID> &p_textures, const Vector<float> &p_params, const Vector2i &p_groups) override { gpu_scene->scene_set_generator_inputs(p_scene, p_generator, p_textures, p_params, p_groups); }
 	virtual void gpu_scene_set_params(RID p_scene, float p_lod_px, float p_shadow_lod_px) override { gpu_scene->scene_set_params(p_scene, p_lod_px, p_shadow_lod_px); }
 	virtual void gpu_scene_set_enabled(RID p_scene, bool p_enabled) override { gpu_scene->scene_set_enabled(p_scene, p_enabled); }
 	virtual Dictionary gpu_scene_get_stats(RID p_scene) const override { return gpu_scene->scene_get_stats(p_scene); }

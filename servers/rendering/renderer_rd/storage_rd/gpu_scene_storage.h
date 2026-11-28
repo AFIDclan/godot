@@ -75,6 +75,7 @@ private:
 		MODE_TOP,
 		MODE_EMIT,
 		MODE_WRITE,
+		MODE_GEN_EMIT,
 		MODE_MAX
 	};
 
@@ -120,6 +121,28 @@ private:
 		int shadow_mode = 0;
 	};
 
+	// A generator: a compute kernel (the game's GLSL after the header gen_header() writes) emitting instances into its
+	// batch for the camera's view, into its own region of the output (past the selection's).
+	struct Generator {
+		uint32_t batch = 0;
+		uint32_t piece = 0;
+		uint32_t capacity = 0;
+		uint32_t base = 0; // (its first output slot)
+		String source;
+		String error;
+		RID shader, pipeline;
+		LocalVector<RID> textures; // (RenderingServer texture RIDs)
+		Vector<float> params;
+		uint32_t groups_x = 1, groups_y = 1;
+		RID b_params;
+		uint32_t params_bytes = 0;
+		RID set0, set1;
+		bool dirty = true;
+		bool has_inputs = false; // (it compiles once the game has given its inputs: the header declares its textures)
+		bool ready = false;      // (prepared this frame)
+		uint32_t last_count = 0;
+	};
+
 	struct Scene {
 		RID scenario;
 		bool enabled = true;
@@ -138,6 +161,9 @@ private:
 		RID b_instances, b_archetypes, b_levels, b_draws, b_pieces, b_groups, b_batches, b_views;
 		RID b_counts, b_segments, b_commands, b_draw_counts, b_output, b_stats;
 		RID b_occ, b_hzb, b_stamps, b_picks;
+		LocalVector<Generator> generators;
+		RID b_gen_counts;
+		uint32_t gen_total = 0; // (the output slots the generators own, past output_capacity)
 		uint32_t hzb_capacity = 0;
 		uint32_t stamp_capacity = 0;
 		uint32_t occlusion_frame = 100;
@@ -162,6 +188,9 @@ private:
 	RID _storage(const Vector<uint8_t> &p_data, uint32_t p_min_size = 16, bool p_indirect = false);
 	void _rebuild_tables(Scene *p_scene);
 	void _update_sets(Scene *p_scene);
+	void _realloc_output(Scene *p_scene, RID p_rid);
+	bool _gen_prepare(Scene *p_scene, Generator &p_gen);
+	static String gen_header(int p_textures);
 
 public:
 	static GPUSceneStorage *get_singleton() { return singleton; }
@@ -181,6 +210,10 @@ public:
 	void scene_set_instance_count(RID p_scene, int p_count);
 	void scene_set_groups(RID p_scene, const Vector<float> &p_data, const Vector<int32_t> &p_parents);
 	void scene_set_capacity(RID p_scene, int p_instances);
+	int scene_add_generator(RID p_scene, int p_batch, int p_piece, const String &p_source, int p_capacity);
+	void scene_set_generator_source(RID p_scene, int p_generator, const String &p_source);
+	void scene_set_generator_inputs(RID p_scene, int p_generator, const TypedArray<RID> &p_textures, const Vector<float> &p_params, const Vector2i &p_groups);
+	void gen_counts_arrived(const Vector<uint8_t> &p_data, RID p_scene);
 	void scene_set_params(RID p_scene, float p_lod_px, float p_shadow_lod_px);
 	void scene_set_enabled(RID p_scene, bool p_enabled);
 	Dictionary scene_get_stats(RID p_scene) const;
