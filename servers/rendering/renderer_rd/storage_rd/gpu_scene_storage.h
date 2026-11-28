@@ -127,10 +127,12 @@ private:
 	// A generator: a compute kernel (the game's GLSL after the header gen_header() writes) emitting instances into its
 	// batch for the camera's view, into its own region of the output (past the selection's).
 	struct Generator {
+		bool is_source = false; // (no batch: it writes instances, before the selection)
+		bool source_kind() const { return is_source; }
 		uint32_t batch = 0;
 		uint32_t piece = 0;
 		uint32_t capacity = 0;
-		uint32_t base = 0; // (its first output slot)
+		uint32_t base = 0; // (its first output slot; a source's first instance)
 		String source;
 		String error;
 		RID shader, pipeline;
@@ -172,6 +174,7 @@ private:
 		uint32_t chunk_capacity = 0;
 		LocalVector<uint32_t> dirty_chunks;
 		LocalVector<uint8_t> dirty_mark;
+		uint32_t src_total = 0; // (the instances the sources own, past instance_capacity)
 		uint32_t gen_total = 0; // (the output slots the generators own, past output_capacity)
 		uint32_t hzb_capacity = 0;
 		uint32_t stamp_capacity = 0;
@@ -198,8 +201,9 @@ private:
 	void _rebuild_tables(Scene *p_scene);
 	void _update_sets(Scene *p_scene);
 	void _realloc_output(Scene *p_scene, RID p_rid);
+	void _realloc_instances(Scene *p_scene, uint32_t p_capacity);
 	bool _gen_prepare(Scene *p_scene, Generator &p_gen);
-	static String gen_header(int p_textures);
+	static String gen_header(int p_textures, bool p_source);
 
 public:
 	static GPUSceneStorage *get_singleton() { return singleton; }

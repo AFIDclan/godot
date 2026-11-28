@@ -231,9 +231,9 @@ layout(push_constant, std430) uniform Params {
 	uint frame;
 	uint occlusion; // mips in the occlusion buffer (0: none)
 	uint view_mask; // the views any batch draws in (the rest aren't picked for at all)
-	uint pad0;      // (MODE_BOUNDS: the dirty chunks)
-	uint pad1;
-	uint pad2;
+	uint pad0;      // (MODE_BOUNDS: the dirty chunks; MODE_COUNT / MODE_WRITE: a source + 1, 0 the set instances)
+	uint pad1;      // (a source's first instance)
+	uint pad2;      // (a source's region)
 }
 params;
 
@@ -336,7 +336,8 @@ int pick(Instance inst, Archetype a, uint vi, vec3 c, float r, float s) {
 	}
 	if (vi == 0u && params.occlusion > 0u) {
 		// (MODE_COUNT stamps the frame it was seen; both passes then draw it while seen within the timeout)
-		uint ii = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+		uint ii = params.pad0 > 0u ? params.pad1 + inst.pad % params.pad2
+								   : gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
 #ifdef MODE_COUNT
 		if (!hzb_hides(c, r)) {
 			stamps.data[ii] = params.frame;
@@ -358,7 +359,13 @@ int pick(Instance inst, Archetype a, uint vi, vec3 c, float r, float s) {
 
 void main() {
 	uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
-	if (i >= params.instance_count) {
+	bool from_source = params.pad0 > 0u;
+	if (from_source) {
+		if (i >= min(gen_counts.data[params.pad0 - 1u], params.pad2)) {
+			return; // (past what the source wrote this frame)
+		}
+		i += params.pad1;
+	} else if (i >= params.instance_count) {
 		return;
 	}
 #ifdef MODE_WRITE
@@ -368,7 +375,7 @@ void main() {
 	}
 #else
 	uvec2 pk = uvec2(0u);
-	uint want = chunk_vis.data[i / CHUNK];
+	uint want = from_source ? 0xFFFFFFFFu : chunk_vis.data[i / CHUNK];
 	if (want == 0u) {
 		picks.data[i] = uvec2(0u);
 		return; // (no view wants its chunk: its instance isn't even read)
