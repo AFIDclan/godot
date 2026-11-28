@@ -124,9 +124,9 @@ layout(set = 0, binding = 8, std430) restrict buffer Counts {
 }
 counts;
 
-// per segment (view * batch_count + batch): x instance total, y first instance (MODE_TOP)
+// per segment (view * batch_count + batch): x instance total, y first instance (MODE_TOP), z triangles, w commands
 layout(set = 0, binding = 9, std430) restrict buffer Segments {
-	uvec2 data[];
+	uvec4 data[];
 }
 segments;
 
@@ -154,6 +154,27 @@ layout(set = 0, binding = 13, std430) restrict buffer Stats {
 }
 stats;
 
+// the camera's occlusion buffer this frame (RendererSceneOcclusionCull's: distances from the camera, a mip the
+// farthest of the four below)
+layout(set = 0, binding = 14, std430) restrict readonly buffer Occlusion {
+	mat4 view;
+	mat4 proj;
+	vec4 cam; // position, near
+	uvec4 mips[16]; // offset, width, height
+}
+occ;
+
+layout(set = 0, binding = 15, std430) restrict readonly buffer HZB {
+	float data[];
+}
+hzb;
+
+// per instance: the last frame it was seen by the camera (occlusion's timeout: the raster is jittered)
+layout(set = 0, binding = 16, std430) restrict buffer Stamps {
+	uint data[];
+}
+stamps;
+
 layout(push_constant, std430) uniform Params {
 	uint instance_count;
 	uint view_count;
@@ -161,10 +182,16 @@ layout(push_constant, std430) uniform Params {
 	uint batch_count;
 	uint capacity;
 	uint group_count;
+	uint frame;
+	uint occlusion; // mips in the occlusion buffer (0: none)
+	uint view_mask; // the views any batch draws in (the rest aren't picked for at all)
 	uint pad0;
 	uint pad1;
+	uint pad2;
 }
 params;
+
+#define OCCLUSION_TIMEOUT 9u
 
 #if defined(MODE_COUNT) || defined(MODE_WRITE)
 
@@ -214,6 +241,47 @@ bool group_allows(Instance inst, View v) {
 	return true;
 }
 
+// Whether the camera's occlusion buffer hides the sphere (Godot's own test: RendererSceneOcclusionCull::HZBuffer).
+bool hzb_hides(vec3 c, float r) {
+	float dist = distance(occ.cam.xyz, c);
+	if (dist <= r * 1.7321) {
+		return false;
+	}
+	float min_depth = dist - r * 1.7321; // (the box round the sphere: its nearest corner)
+	vec2 mn = vec2(1e9), mx = vec2(-1e9);
+	for (int j = 0; j < 8; j++) {
+		vec3 corner = c + vec3((j & 4) != 0 ? -r : r, (j & 2) != 0 ? -r : r, (j & 1) != 0 ? -r : r);
+		vec4 v = occ.view * vec4(corner, 1.0);
+		if (-v.z < occ.cam.w) {
+			return false;
+		}
+		vec4 p = occ.proj * v;
+		vec2 n = p.xy / p.w * 0.5 + 0.5;
+		mn = min(mn, n);
+		mx = max(mx, n);
+	}
+	mn = clamp(mn, 0.0, 1.0);
+	mx = clamp(mx, 0.0, 1.0);
+	uvec4 m0 = occ.mips[0];
+	vec2 diag = (mx - mn) * vec2(m0.yz);
+	int lod = clamp(int(ceil(log2(max(max(diag.x, diag.y), 1.0)))), 0, int(params.occlusion) - 1);
+	uvec4 m = occ.mips[lod];
+	int w = int(m.y), h = int(m.z);
+	int x0 = clamp(int(mn.x * w) - 1, 0, w - 1), x1 = clamp(int(mx.x * w) + 1, 0, w - 1);
+	int y0 = clamp(int(mn.y * h) - 1, 0, h - 1), y1 = clamp(int(mx.y * h) + 1, 0, h - 1);
+	if ((x1 - x0 + 1) * (y1 - y0 + 1) > 64) {
+		return false;
+	}
+	for (int y = y0; y <= y1; y++) {
+		for (int x = x0; x <= x1; x++) {
+			if (hzb.data[m.x + uint(y * w + x)] > min_depth) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 // The level drawn in view v (-1: none).
 int pick(Instance inst, Archetype a, uint vi, vec3 c, float r, float s) {
 	View v = views.data[vi];
@@ -222,6 +290,18 @@ int pick(Instance inst, Archetype a, uint vi, vec3 c, float r, float s) {
 	}
 	if (!group_allows(inst, v)) {
 		return -1;
+	}
+	if (vi == 0u && params.occlusion > 0u) {
+		// (MODE_COUNT stamps the frame it was seen; both passes then draw it while seen within the timeout)
+		uint ii = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+#ifdef MODE_COUNT
+		if (!hzb_hides(c, r)) {
+			stamps.data[ii] = params.frame;
+		}
+#endif
+		if (params.frame - stamps.data[ii] >= OCCLUSION_TIMEOUT) {
+			return -1;
+		}
 	}
 	float allow = v.lod.y / (view_scale(v, c, r) * s); // metres of error allowed
 	int l = 0;
@@ -251,6 +331,9 @@ void main() {
 	float r = a.sphere.w * s;
 
 	for (uint vi = 0u; vi < params.view_count; vi++) {
+		if ((params.view_mask & (1u << vi)) == 0u) {
+			continue;
+		}
 		int l = pick(inst, a, vi, c, r, s);
 		if (l < 0) {
 			continue;
@@ -372,6 +455,7 @@ shared uint s_cnt[256];
 shared uint s_nz[256];
 shared uint carry_cnt;
 shared uint carry_nz;
+shared uint tri_sum;
 
 void main() {
 	uint seg = gl_WorkGroupID.x;
@@ -384,6 +468,7 @@ void main() {
 	if (t == 0u) {
 		carry_cnt = 0u;
 		carry_nz = 0u;
+		tri_sum = 0u;
 	}
 	barrier();
 	for (uint k0 = 0u; k0 < bt.piece_count; k0 += 256u) {
@@ -412,6 +497,7 @@ void main() {
 				commands.data[slot * 5u + 2u] = p.first_index;
 				commands.data[slot * 5u + 3u] = uint(p.vertex_offset);
 				commands.data[slot * 5u + 4u] = at;
+				atomicAdd(tri_sum, visible * (p.index_count / 3u));
 			}
 		}
 		barrier();
@@ -423,6 +509,8 @@ void main() {
 	}
 	if (t == 0u) {
 		draw_counts.data[seg] = carry_nz;
+		segments.data[seg].z = tri_sum;
+		segments.data[seg].w = carry_nz;
 	}
 	// (the rest of the segment's commands drawn empty: without indirect counts every one of them is drawn)
 	for (uint k = carry_nz + t; k < bt.piece_count; k += 256u) {

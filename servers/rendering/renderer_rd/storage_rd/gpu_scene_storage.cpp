@@ -8,6 +8,10 @@
 
 using namespace RendererRD;
 
+struct HeavyCmp {
+	_FORCE_INLINE_ bool operator()(const Vector4i &a, const Vector4i &b) const { return a.w > b.w; }
+};
+
 GPUSceneStorage *GPUSceneStorage::singleton = nullptr;
 
 static LocalVector<RID> gpu_scenes; // every scene, in creation order (select walks them)
@@ -82,7 +86,8 @@ void GPUSceneStorage::scene_free(RID p_rid) {
 		}
 	}
 	RID *bufs[] = { &s->b_instances, &s->b_archetypes, &s->b_levels, &s->b_draws, &s->b_pieces, &s->b_groups, &s->b_batches,
-		&s->b_views, &s->b_counts, &s->b_segments, &s->b_commands, &s->b_draw_counts, &s->b_output, &s->b_stats };
+		&s->b_views, &s->b_counts, &s->b_segments, &s->b_commands, &s->b_draw_counts, &s->b_output, &s->b_stats, &s->b_occ,
+		&s->b_hzb, &s->b_stamps };
 	for (RID *b : bufs) {
 		_free_buffer(*b); // (the uniform sets go with them)
 	}
@@ -140,7 +145,7 @@ void GPUSceneStorage::_rebuild_tables(Scene *s) {
 	_free_buffer(s->b_commands);
 	s->b_commands = _storage(Vector<uint8_t>(), entries * COMMAND_BYTES, true);
 	_free_buffer(s->b_segments);
-	s->b_segments = _storage(Vector<uint8_t>(), segs * 8);
+	s->b_segments = _storage(Vector<uint8_t>(), segs * 16);
 	_free_buffer(s->b_draw_counts);
 	s->b_draw_counts = _storage(Vector<uint8_t>(), segs * 4, true);
 	if (s->b_views.is_null()) {
@@ -332,8 +337,88 @@ Dictionary GPUSceneStorage::scene_get_stats(RID p_scene) const {
 		per_view.push_back(s->stats[2 + v]);
 	}
 	d["views"] = per_view;
+	// the camera view per batch: [instances, triangles, commands]
+	Array per_batch;
+	uint64_t tris = 0;
+	for (uint32_t b = 0; b < s->batch_stats.size() / 4; b++) {
+		Array e;
+		e.push_back(s->batch_stats[b * 4 + 0]);
+		e.push_back(s->batch_stats[b * 4 + 2]);
+		e.push_back(s->batch_stats[b * 4 + 3]);
+		per_batch.push_back(e);
+		tris += s->batch_stats[b * 4 + 2];
+	}
+	d["batch_views0"] = per_batch;
+	d["triangles"] = tris;
+	// the camera view's heaviest commands: [batch, piece, instances, triangles] (the 40 with the most triangles)
+	LocalVector<Vector4i> heavy;
+	for (uint32_t b = 0; b < s->batches.size() && (b + 1) * 1 <= s->batches.size(); b++) {
+		const Batch &B = s->batches[b];
+		const uint32_t nc = b * 4 + 3 < s->batch_stats.size() ? s->batch_stats[b * 4 + 3] : 0u;
+		for (uint32_t k = 0; k < nc && (B.first_piece + k) * 5 + 4 < s->view0_commands.size(); k++) {
+			const uint32_t *c = s->view0_commands.ptr() + (B.first_piece + k) * 5;
+			// (which piece: the one whose first index it is)
+			int piece = -1;
+			for (uint32_t p = 0; p < B.piece_count; p++) {
+				if (s->pieces[(B.first_piece + p) * 4 + 1] == c[2]) {
+					piece = (int)p;
+					break;
+				}
+			}
+			heavy.push_back(Vector4i(b, piece, c[1], c[1] * (c[0] / 3)));
+		}
+	}
+	heavy.sort_custom<HeavyCmp>();
+	Array hv;
+	for (uint32_t i = 0; i < MIN(heavy.size(), 40u); i++) {
+		Array e;
+		e.push_back(heavy[i].x);
+		e.push_back(heavy[i].y);
+		e.push_back(heavy[i].z);
+		e.push_back(heavy[i].w);
+		hv.push_back(e);
+	}
+	d["heavy_view0"] = hv;
 	d["frame"] = s->stats_frame;
 	return d;
+}
+
+static void _gpu_scene_commands_arrived(const Vector<uint8_t> &p_data, RID p_scene) {
+	GPUSceneStorage *st = GPUSceneStorage::get_singleton();
+	if (st) {
+		st->commands_arrived(p_data, p_scene);
+	}
+}
+
+void GPUSceneStorage::commands_arrived(const Vector<uint8_t> &p_data, RID p_scene) {
+	Scene *s = scene_owner.get_or_null(p_scene);
+	if (!s) {
+		return;
+	}
+	s->view0_commands.resize(p_data.size() / 4);
+	if (p_data.size()) {
+		memcpy(s->view0_commands.ptr(), p_data.ptr(), (p_data.size() / 4) * 4);
+	}
+}
+
+static void _gpu_scene_segments_arrived(const Vector<uint8_t> &p_data, RID p_scene) {
+	GPUSceneStorage *st = GPUSceneStorage::get_singleton();
+	if (st) {
+		st->segments_arrived(p_data, p_scene);
+	}
+}
+
+void GPUSceneStorage::segments_arrived(const Vector<uint8_t> &p_data, RID p_scene) {
+	Scene *s = scene_owner.get_or_null(p_scene);
+	if (!s) {
+		return;
+	}
+	// (the first batch_count segments: the camera view's)
+	const uint32_t n = MIN((uint32_t)p_data.size() / 16, (uint32_t)s->batches.size());
+	s->batch_stats.resize(n * 4);
+	if (n) {
+		memcpy(s->batch_stats.ptr(), p_data.ptr(), n * 16);
+	}
 }
 
 static void _gpu_scene_stats_arrived(const Vector<uint8_t> &p_data, RID p_scene) {
@@ -373,10 +458,22 @@ void GPUSceneStorage::_update_sets(Scene *s) {
 		s->b_levels = _storage(Vector<uint8_t>(), 64);
 		s->b_draws = _storage(Vector<uint8_t>(), 16);
 	}
-	RID bufs[14] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
-		s->b_counts, s->b_segments, s->b_commands, s->b_draw_counts, s->b_output, s->b_stats };
+	if (s->b_occ.is_null()) {
+		s->b_occ = _storage(Vector<uint8_t>(), sizeof(GPUOcclusion));
+	}
+	if (s->b_hzb.is_null()) {
+		s->hzb_capacity = 4096;
+		s->b_hzb = _storage(Vector<uint8_t>(), s->hzb_capacity * 4);
+	}
+	if (s->b_stamps.is_null() || s->stamp_capacity < s->instance_capacity) {
+		_free_buffer(s->b_stamps);
+		s->stamp_capacity = MAX(s->instance_capacity, 1024u);
+		s->b_stamps = _storage(Vector<uint8_t>(), s->stamp_capacity * 4);
+	}
+	RID bufs[17] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
+		s->b_counts, s->b_segments, s->b_commands, s->b_draw_counts, s->b_output, s->b_stats, s->b_occ, s->b_hzb, s->b_stamps };
 	Vector<RD::Uniform> uniforms;
-	for (int i = 0; i < 14; i++) {
+	for (int i = 0; i < 17; i++) {
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 		u.binding = i;
@@ -392,7 +489,7 @@ void GPUSceneStorage::_update_sets(Scene *s) {
 	s->sets_dirty = false;
 }
 
-void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views) {
+void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, const Occlusion &p_occlusion) {
 	if (gpu_scenes.is_empty() || p_views.is_empty()) {
 		return;
 	}
@@ -412,7 +509,46 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views) {
 				}
 			}
 		}
+		if (s->stamp_capacity < s->instance_capacity) {
+			s->sets_dirty = true; // (the per-instance stamps grow with the instances)
+		}
+		// the camera's occlusion buffer: grown if need be before the sets are made
+		uint32_t occ_mips = 0;
+		if (p_occlusion.data && p_occlusion.sizes && p_occlusion.sizes->size() && !p_views[0].shadow) {
+			const uint32_t n = p_occlusion.data->size();
+			if (n > s->hzb_capacity) {
+				_free_buffer(s->b_hzb);
+				s->hzb_capacity = n;
+				s->b_hzb = _storage(Vector<uint8_t>(), n * 4);
+				s->sets_dirty = true;
+			}
+			occ_mips = MIN(p_occlusion.sizes->size(), 16u);
+		}
 		_update_sets(s);
+		if (occ_mips > 0) {
+			GPUOcclusion go = {};
+			const Projection view = Projection(p_occlusion.cam.affine_inverse());
+			for (int c = 0; c < 4; c++) {
+				for (int r = 0; r < 4; r++) {
+					go.view[c * 4 + r] = view.columns[c][r];
+					go.proj[c * 4 + r] = p_occlusion.proj.columns[c][r];
+				}
+			}
+			go.cam[0] = p_occlusion.cam.origin.x;
+			go.cam[1] = p_occlusion.cam.origin.y;
+			go.cam[2] = p_occlusion.cam.origin.z;
+			go.cam[3] = p_occlusion.proj.get_z_near();
+			uint32_t ofs = 0;
+			for (uint32_t m = 0; m < occ_mips; m++) {
+				const Size2i sz = (*p_occlusion.sizes)[m];
+				go.mips[m][0] = ofs;
+				go.mips[m][1] = sz.x;
+				go.mips[m][2] = sz.y;
+				ofs += sz.x * sz.y;
+			}
+			rd->buffer_update(s->b_occ, 0, sizeof(GPUOcclusion), &go);
+			rd->buffer_update(s->b_hzb, 0, MIN(ofs, p_occlusion.data->size()) * 4, p_occlusion.data->ptr());
+		}
 
 		const uint32_t nv = MIN(p_views.size(), (uint32_t)MAX_VIEWS);
 		// the views, and which batches each draws
@@ -438,12 +574,14 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views) {
 		}
 		rd->buffer_update(s->b_views, 0, sizeof(GPUView) * nv, gv);
 		LocalVector<uint32_t> bt;
+		uint32_t any_view = 0;
 		bt.resize(s->batches.size() * 4);
 		for (uint32_t b = 0; b < s->batches.size(); b++) {
 			const Batch &B = s->batches[b];
 			bt[b * 4 + 0] = B.first_piece;
 			bt[b * 4 + 1] = B.piece_count;
 			bt[b * 4 + 2] = (B.shadow_mode != 2 ? camera_views : 0u) | (B.shadow_mode != 0 ? shadow_views : 0u);
+			any_view |= bt[b * 4 + 2];
 			bt[b * 4 + 3] = 0;
 		}
 		rd->buffer_update(s->b_batches, 0, bt.size() * 4, bt.ptr());
@@ -457,6 +595,9 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views) {
 		pc.batch_count = s->batches.size();
 		pc.capacity = s->output_capacity;
 		pc.group_count = s->group_count;
+		pc.frame = ++s->occlusion_frame;
+		pc.occlusion = occ_mips;
+		pc.view_mask = any_view;
 		const uint32_t segs = nv * s->batches.size();
 		const uint32_t groups_inst = (s->instance_count + 63) / 64;
 
@@ -486,6 +627,8 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views) {
 		if (!s->stats_pending && s->frames % 30 == 0) {
 			s->stats_pending = true;
 			rd->buffer_get_data_async(s->b_stats, callable_mp_static(&_gpu_scene_stats_arrived).bind(rid));
+			rd->buffer_get_data_async(s->b_segments, callable_mp_static(&_gpu_scene_segments_arrived).bind(rid), 0, s->batches.size() * 16);
+			rd->buffer_get_data_async(s->b_commands, callable_mp_static(&_gpu_scene_commands_arrived).bind(rid), 0, s->piece_total * COMMAND_BYTES);
 		}
 	}
 }

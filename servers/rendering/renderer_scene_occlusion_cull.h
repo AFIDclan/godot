@@ -163,6 +163,9 @@ public:
 		_FORCE_INLINE_ bool is_empty() const {
 			return sizes.is_empty();
 		}
+		// (the GPU scene uploads it: every mip's distances, mip 0 first, contiguous; each mip's size)
+		_FORCE_INLINE_ const LocalVector<float> &get_data() const { return data; }
+		_FORCE_INLINE_ const LocalVector<Size2i> &get_sizes() const { return sizes; }
 
 		virtual void clear();
 		virtual void resize(const Size2i &p_size);

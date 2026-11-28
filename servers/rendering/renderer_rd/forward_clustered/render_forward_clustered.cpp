@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/gpu_scene_storage.h"
+#include "servers/rendering/renderer_scene_occlusion_cull.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -2888,7 +2889,15 @@ void RenderForwardClustered::_gpu_scene_select(const RenderDataRD *p_render_data
 		}
 		views.push_back(v);
 	}
-	gs->select(render_scenario, views);
+	RendererRD::GPUSceneStorage::Occlusion occ;
+	const RendererSceneOcclusionCull::HZBuffer *hzb = (const RendererSceneOcclusionCull::HZBuffer *)render_occlusion;
+	if (hzb && !hzb->is_empty() && !p_render_data->scene_data->cam_orthogonal) {
+		occ.data = &hzb->get_data();
+		occ.sizes = &hzb->get_sizes();
+		occ.cam = render_occlusion_cam;
+		occ.proj = render_occlusion_proj;
+	}
+	gs->select(render_scenario, views, occ);
 }
 
 void RenderForwardClustered::_render_shadow_begin() {

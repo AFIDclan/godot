@@ -45,6 +45,10 @@ private:
 
 public:
 	RID render_scenario; // the scenario render_scene is drawing (set round it by RendererSceneCull; the GPU scene's)
+	// this frame's occlusion buffer for the camera render_scene draws (null: none) and the camera it was made from
+	const void *render_occlusion = nullptr;
+	Transform3D render_occlusion_cam;
+	Projection render_occlusion_proj;
 	enum {
 		MAX_DIRECTIONAL_LIGHTS = 8,
 		MAX_DIRECTIONAL_LIGHT_CASCADES = 4,

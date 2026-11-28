@@ -47,6 +47,15 @@ public:
 		FLAG_STANDIN = 2,
 	};
 
+	// The camera's occlusion buffer this frame (RendererSceneOcclusionCull: distances from the camera, each mip the
+	// farthest of the four below; null data: none).
+	struct Occlusion {
+		const LocalVector<float> *data = nullptr;
+		const LocalVector<Size2i> *sizes = nullptr;
+		Transform3D cam;
+		Projection proj;
+	};
+
 	// One view of a frame (filled by the renderer).
 	struct View {
 		Plane planes[6];
@@ -81,8 +90,19 @@ private:
 		uint32_t batch_count;
 		uint32_t capacity;
 		uint32_t group_count;
+		uint32_t frame;
+		uint32_t occlusion; // mips in the occlusion buffer (0: none)
+		uint32_t view_mask;
 		uint32_t pad0;
 		uint32_t pad1;
+		uint32_t pad2;
+	};
+
+	struct GPUOcclusion {
+		float view[16]; // the camera's inverse (world -> view), column-major
+		float proj[16];
+		float cam[4]; // position, near
+		uint32_t mips[16][4]; // offset, width, height
 	};
 
 	struct GPUView {
@@ -116,6 +136,10 @@ private:
 
 		RID b_instances, b_archetypes, b_levels, b_draws, b_pieces, b_groups, b_batches, b_views;
 		RID b_counts, b_segments, b_commands, b_draw_counts, b_output, b_stats;
+		RID b_occ, b_hzb, b_stamps;
+		uint32_t hzb_capacity = 0;
+		uint32_t stamp_capacity = 0;
+		uint32_t occlusion_frame = 100;
 		RID uniform_sets[MODE_MAX];
 		bool sets_dirty = true;
 		bool tables_dirty = true; // pieces / batches changed: the per (view, piece) buffers re-made
@@ -126,6 +150,8 @@ private:
 		bool stats_pending = false;
 		uint64_t frames = 0;
 		uint32_t last_view_count = 0;
+		LocalVector<uint32_t> batch_stats; // (the camera view's segments: instances, first, triangles, commands)
+		LocalVector<uint32_t> view0_commands; // (the camera view's commands, read back now and then: debugging)
 	};
 
 	mutable RID_Owner<Scene, true> scene_owner;
@@ -158,10 +184,12 @@ public:
 	void scene_set_enabled(RID p_scene, bool p_enabled);
 	Dictionary scene_get_stats(RID p_scene) const;
 	void stats_arrived(const Vector<uint8_t> &p_data, RID p_scene); // (the stats' async readback)
+	void segments_arrived(const Vector<uint8_t> &p_data, RID p_scene);
+	void commands_arrived(const Vector<uint8_t> &p_data, RID p_scene);
 
 	// The renderer: before a scene's passes, every GPU scene of that scenario selects for these views (view 0 the
 	// camera's, 1.. the shadow passes'), then each pass draws its batches from its view's commands.
-	void select(RID p_scenario, const LocalVector<View> &p_views);
+	void select(RID p_scenario, const LocalVector<View> &p_views, const Occlusion &p_occlusion = Occlusion());
 	// The draw of a batch's multimesh in a view: false if it isn't a GPU scene's (or not selected this frame).
 	bool get_draw(RID p_scene, uint32_t p_batch, uint32_t p_view, RID &r_commands, uint32_t &r_offset, RID &r_count, uint32_t &r_count_offset, uint32_t &r_max_draws) const;
 };
