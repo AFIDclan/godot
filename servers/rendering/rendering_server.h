@@ -287,6 +287,20 @@ public:
 	virtual void multimesh_set_visible_instances(RID p_multimesh, int p_visible) = 0;
 	virtual int multimesh_get_visible_instances(RID p_multimesh) const = 0;
 
+	/* GPU SCENE API: instances in video memory whose levels of detail the GPU picks per view (camera, shadows) */
+
+	virtual RID gpu_scene_create() = 0;
+	virtual void gpu_scene_set_scenario(RID p_scene, RID p_scenario) = 0;
+	virtual int gpu_scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode) = 0;
+	virtual void gpu_scene_set_archetypes(RID p_scene, const Vector<float> &p_spheres, const Vector<int32_t> &p_archetype_levels, const Vector<float> &p_level_data, const Vector<int32_t> &p_level_draws, const Vector<int32_t> &p_draws) = 0;
+	virtual void gpu_scene_set_instances(RID p_scene, int p_first, const Vector<float> &p_data, const Vector<int32_t> &p_meta) = 0;
+	virtual void gpu_scene_set_instance_count(RID p_scene, int p_count) = 0;
+	virtual void gpu_scene_set_groups(RID p_scene, const Vector<float> &p_data, const Vector<int32_t> &p_parents) = 0;
+	virtual void gpu_scene_set_capacity(RID p_scene, int p_instances) = 0;
+	virtual void gpu_scene_set_params(RID p_scene, float p_lod_px, float p_shadow_lod_px) = 0;
+	virtual void gpu_scene_set_enabled(RID p_scene, bool p_enabled) = 0;
+	virtual Dictionary gpu_scene_get_stats(RID p_scene) const = 0;
+
 	/* SKELETON API */
 
 	virtual RID skeleton_create() = 0;

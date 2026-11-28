@@ -460,6 +460,20 @@ public:
 	FUNC2(multimesh_set_visible_instances, RID, int)
 	FUNC1RC(int, multimesh_get_visible_instances, RID)
 
+	/* GPU SCENE API */
+
+	FUNCRIDSPLIT(gpu_scene)
+	FUNC2(gpu_scene_set_scenario, RID, RID)
+	FUNC4R(int, gpu_scene_add_batch, RID, RID, const Vector<int32_t> &, int)
+	FUNC6(gpu_scene_set_archetypes, RID, const Vector<float> &, const Vector<int32_t> &, const Vector<float> &, const Vector<int32_t> &, const Vector<int32_t> &)
+	FUNC4(gpu_scene_set_instances, RID, int, const Vector<float> &, const Vector<int32_t> &)
+	FUNC2(gpu_scene_set_instance_count, RID, int)
+	FUNC3(gpu_scene_set_groups, RID, const Vector<float> &, const Vector<int32_t> &)
+	FUNC2(gpu_scene_set_capacity, RID, int)
+	FUNC3(gpu_scene_set_params, RID, float, float)
+	FUNC2(gpu_scene_set_enabled, RID, bool)
+	FUNC1RC(Dictionary, gpu_scene_get_stats, RID)
+
 	/* SKELETON API */
 
 	FUNCRIDSPLIT(skeleton)

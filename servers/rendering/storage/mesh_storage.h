@@ -33,6 +33,7 @@
 #include "core/math/color.h"
 #include "core/math/transform_2d.h"
 #include "core/templates/local_vector.h"
+#include "core/variant/dictionary.h"
 #include "servers/rendering/rendering_server_enums.h"
 #include "servers/rendering/rendering_server_types.h"
 #include "servers/rendering/storage/utilities.h"
@@ -162,6 +163,21 @@ public:
 	virtual int multimesh_get_visible_instances(RID p_multimesh) const;
 
 	virtual AABB multimesh_get_aabb(RID p_multimesh);
+
+	/* GPU SCENE API (renderer_rd/storage_rd/gpu_scene_storage.h; the other renderers ignore it) */
+
+	virtual RID gpu_scene_allocate() { return RID(); }
+	virtual void gpu_scene_initialize(RID p_rid) {}
+	virtual void gpu_scene_set_scenario(RID p_scene, RID p_scenario) {}
+	virtual int gpu_scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode) { return -1; }
+	virtual void gpu_scene_set_archetypes(RID p_scene, const Vector<float> &p_spheres, const Vector<int32_t> &p_archetype_levels, const Vector<float> &p_level_data, const Vector<int32_t> &p_level_draws, const Vector<int32_t> &p_draws) {}
+	virtual void gpu_scene_set_instances(RID p_scene, int p_first, const Vector<float> &p_data, const Vector<int32_t> &p_meta) {}
+	virtual void gpu_scene_set_instance_count(RID p_scene, int p_count) {}
+	virtual void gpu_scene_set_groups(RID p_scene, const Vector<float> &p_data, const Vector<int32_t> &p_parents) {}
+	virtual void gpu_scene_set_capacity(RID p_scene, int p_instances) {}
+	virtual void gpu_scene_set_params(RID p_scene, float p_lod_px, float p_shadow_lod_px) {}
+	virtual void gpu_scene_set_enabled(RID p_scene, bool p_enabled) {}
+	virtual Dictionary gpu_scene_get_stats(RID p_scene) const { return Dictionary(); }
 
 	virtual RID _multimesh_allocate() = 0;
 	virtual void _multimesh_initialize(RID p_rid) = 0;

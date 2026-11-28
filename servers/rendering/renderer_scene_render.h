@@ -44,6 +44,7 @@ private:
 	RendererCompositorStorage compositor_storage;
 
 public:
+	RID render_scenario; // the scenario render_scene is drawing (set round it by RendererSceneCull; the GPU scene's)
 	enum {
 		MAX_DIRECTIONAL_LIGHTS = 8,
 		MAX_DIRECTIONAL_LIGHT_CASCADES = 4,

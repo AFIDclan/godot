@@ -44,6 +44,7 @@ MeshStorage *MeshStorage::get_singleton() {
 
 MeshStorage::MeshStorage() {
 	singleton = this;
+	gpu_scene = memnew(GPUSceneStorage);
 
 	default_rd_storage_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 4);
 
@@ -188,6 +189,8 @@ MeshStorage::MeshStorage() {
 }
 
 MeshStorage::~MeshStorage() {
+	memdelete(gpu_scene);
+	gpu_scene = nullptr;
 	//def buffers
 	for (int i = 0; i < DEFAULT_RD_BUFFER_MAX; i++) {
 		RD::get_singleton()->free_rid(mesh_default_rd_buffers[i]);
@@ -201,7 +204,10 @@ MeshStorage::~MeshStorage() {
 }
 
 bool MeshStorage::free(RID p_rid) {
-	if (owns_mesh(p_rid)) {
+	if (gpu_scene && gpu_scene->owns_scene(p_rid)) {
+		gpu_scene->scene_free(p_rid);
+		return true;
+	} else if (owns_mesh(p_rid)) {
 		mesh_free(p_rid);
 		return true;
 	} else if (owns_mesh_instance(p_rid)) {
@@ -2148,6 +2154,22 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 			multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_AABB);
 		}
 	}
+}
+
+void MeshStorage::_multimesh_set_gpu_scene(RID p_multimesh, RID p_scene, uint32_t p_batch, RID p_buffer) {
+	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL(multimesh);
+	if (multimesh->gpu_scene == p_scene && multimesh->gpu_batch == p_batch && multimesh->external_buffer == p_buffer) {
+		return;
+	}
+	multimesh->gpu_scene = p_scene;
+	multimesh->gpu_batch = p_batch;
+	multimesh->external_buffer = p_buffer;
+	if (multimesh->uniform_set_3d.is_valid() && RD::get_singleton()->uniform_set_is_valid(multimesh->uniform_set_3d)) {
+		RD::get_singleton()->free_rid(multimesh->uniform_set_3d);
+	}
+	multimesh->uniform_set_3d = RID();
+	multimesh->dependency.changed_notify(Dependency::DEPENDENCY_CHANGED_MULTIMESH);
 }
 
 RID MeshStorage::_multimesh_get_command_buffer_rd_rid(RID p_multimesh) const {

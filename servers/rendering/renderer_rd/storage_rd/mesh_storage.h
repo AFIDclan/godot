@@ -35,6 +35,7 @@
 #include "core/templates/self_list.h"
 #include "servers/rendering/renderer_compositor.h"
 #include "servers/rendering/renderer_rd/shaders/skeleton.glsl.gen.h"
+#include "servers/rendering/renderer_rd/storage_rd/gpu_scene_storage.h"
 #include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/storage/mesh_storage.h"
 #include "servers/rendering/storage/utilities.h"
@@ -256,6 +257,10 @@ private:
 		RID uniform_set_3d;
 		RID uniform_set_2d;
 		RID command_buffer; //used if indirect setting is used
+
+		RID gpu_scene; // (a GPU scene's batch: its instances in external_buffer, its draws the scene's)
+		uint32_t gpu_batch = 0;
+		RID external_buffer;
 
 		bool dirty = false;
 		MultiMesh *dirty_list = nullptr;
@@ -687,6 +692,35 @@ public:
 
 	virtual AABB _multimesh_get_aabb(RID p_multimesh) override;
 
+	/* GPU SCENE API */
+
+	GPUSceneStorage *gpu_scene = nullptr;
+
+	virtual RID gpu_scene_allocate() override { return gpu_scene->scene_allocate(); }
+	virtual void gpu_scene_initialize(RID p_rid) override { gpu_scene->scene_initialize(p_rid); }
+	virtual void gpu_scene_set_scenario(RID p_scene, RID p_scenario) override { gpu_scene->scene_set_scenario(p_scene, p_scenario); }
+	virtual int gpu_scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode) override { return gpu_scene->scene_add_batch(p_scene, p_multimesh, p_pieces, p_shadow_mode); }
+	virtual void gpu_scene_set_archetypes(RID p_scene, const Vector<float> &p_spheres, const Vector<int32_t> &p_archetype_levels, const Vector<float> &p_level_data, const Vector<int32_t> &p_level_draws, const Vector<int32_t> &p_draws) override { gpu_scene->scene_set_archetypes(p_scene, p_spheres, p_archetype_levels, p_level_data, p_level_draws, p_draws); }
+	virtual void gpu_scene_set_instances(RID p_scene, int p_first, const Vector<float> &p_data, const Vector<int32_t> &p_meta) override { gpu_scene->scene_set_instances(p_scene, p_first, p_data, p_meta); }
+	virtual void gpu_scene_set_instance_count(RID p_scene, int p_count) override { gpu_scene->scene_set_instance_count(p_scene, p_count); }
+	virtual void gpu_scene_set_groups(RID p_scene, const Vector<float> &p_data, const Vector<int32_t> &p_parents) override { gpu_scene->scene_set_groups(p_scene, p_data, p_parents); }
+	virtual void gpu_scene_set_capacity(RID p_scene, int p_instances) override { gpu_scene->scene_set_capacity(p_scene, p_instances); }
+	virtual void gpu_scene_set_params(RID p_scene, float p_lod_px, float p_shadow_lod_px) override { gpu_scene->scene_set_params(p_scene, p_lod_px, p_shadow_lod_px); }
+	virtual void gpu_scene_set_enabled(RID p_scene, bool p_enabled) override { gpu_scene->scene_set_enabled(p_scene, p_enabled); }
+	virtual Dictionary gpu_scene_get_stats(RID p_scene) const override { return gpu_scene->scene_get_stats(p_scene); }
+
+	// A MultiMesh drawn by a GPU scene: its instances are the scene's output buffer, its draws the scene's commands.
+	void _multimesh_set_gpu_scene(RID p_multimesh, RID p_scene, uint32_t p_batch, RID p_buffer);
+	_FORCE_INLINE_ bool multimesh_get_gpu_scene(RID p_multimesh, RID &r_scene, uint32_t &r_batch) const {
+		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+		if (multimesh == nullptr || multimesh->gpu_scene.is_null()) {
+			return false;
+		}
+		r_scene = multimesh->gpu_scene;
+		r_batch = multimesh->gpu_batch;
+		return true;
+	}
+
 	virtual MultiMeshInterpolator *_multimesh_get_interpolator(RID p_multimesh) const override;
 
 	void _update_dirty_multimeshes();
@@ -733,14 +767,15 @@ public:
 			return RID();
 		}
 		if (!multimesh->uniform_set_3d.is_valid()) {
-			if (!multimesh->buffer.is_valid()) {
+			RID buffer = multimesh->external_buffer.is_valid() ? multimesh->external_buffer : multimesh->buffer;
+			if (!buffer.is_valid()) {
 				return RID();
 			}
 			Vector<RD::Uniform> uniforms;
 			RD::Uniform u;
 			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 			u.binding = 0;
-			u.append_id(multimesh->buffer);
+			u.append_id(buffer);
 			uniforms.push_back(u);
 			multimesh->uniform_set_3d = RD::get_singleton()->uniform_set_create(uniforms, p_shader, p_set);
 		}

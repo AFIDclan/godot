@@ -2503,6 +2503,20 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("multimesh_instance_get_custom_data", "multimesh", "index"), &RenderingServer::multimesh_instance_get_custom_data);
 	ClassDB::bind_method(D_METHOD("multimesh_set_visible_instances", "multimesh", "visible"), &RenderingServer::multimesh_set_visible_instances);
 	ClassDB::bind_method(D_METHOD("multimesh_get_visible_instances", "multimesh"), &RenderingServer::multimesh_get_visible_instances);
+
+	/* GPU SCENE API */
+
+	ClassDB::bind_method(D_METHOD("gpu_scene_create"), &RenderingServer::gpu_scene_create);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_scenario", "scene", "scenario"), &RenderingServer::gpu_scene_set_scenario);
+	ClassDB::bind_method(D_METHOD("gpu_scene_add_batch", "scene", "multimesh", "pieces", "shadow_mode"), &RenderingServer::gpu_scene_add_batch);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_archetypes", "scene", "spheres", "archetype_levels", "level_data", "level_draws", "draws"), &RenderingServer::gpu_scene_set_archetypes);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_instances", "scene", "first", "data", "meta"), &RenderingServer::gpu_scene_set_instances);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_instance_count", "scene", "count"), &RenderingServer::gpu_scene_set_instance_count);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_groups", "scene", "data", "parents"), &RenderingServer::gpu_scene_set_groups);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_capacity", "scene", "instances"), &RenderingServer::gpu_scene_set_capacity);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_params", "scene", "lod_px", "shadow_lod_px"), &RenderingServer::gpu_scene_set_params);
+	ClassDB::bind_method(D_METHOD("gpu_scene_set_enabled", "scene", "enabled"), &RenderingServer::gpu_scene_set_enabled);
+	ClassDB::bind_method(D_METHOD("gpu_scene_get_stats", "scene"), &RenderingServer::gpu_scene_get_stats);
 	ClassDB::bind_method(D_METHOD("multimesh_set_buffer", "multimesh", "buffer"), &RenderingServer::multimesh_set_buffer);
 	ClassDB::bind_method(D_METHOD("multimesh_get_command_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_command_buffer_rd_rid);
 	ClassDB::bind_method(D_METHOD("multimesh_get_buffer_rd_rid", "multimesh"), &RenderingServer::multimesh_get_buffer_rd_rid);

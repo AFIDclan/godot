@@ -34,6 +34,7 @@
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/light_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/gpu_scene_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/particles_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -608,7 +609,18 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				}
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (indirect) {
-				RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+				RID gpu_scene;
+				uint32_t gpu_batch = 0;
+				RID gs_commands, gs_count;
+				uint32_t gs_offset = 0, gs_count_offset = 0, gs_max = 0;
+				if (mesh_storage->multimesh_get_gpu_scene(surf->owner->data->base, gpu_scene, gpu_batch)) {
+					// a GPU scene's batch: this view's compacted commands, as many as the GPU counted
+					if (index_array_rd.is_valid() && RendererRD::GPUSceneStorage::get_singleton()->get_draw(gpu_scene, gpu_batch, p_params->gpu_view, gs_commands, gs_offset, gs_count, gs_count_offset, gs_max)) {
+						RD::get_singleton()->draw_list_draw_indexed_indirect_count(draw_list, gs_commands, gs_offset, gs_count, gs_count_offset, gs_max, 20);
+					}
+				} else {
+					RD::get_singleton()->draw_list_draw_indirect(draw_list, index_array_rd.is_valid(), mesh_storage->_multimesh_get_command_buffer_rd_rid(surf->owner->data->base), surf->surface_index * sizeof(uint32_t) * mesh_storage->INDIRECT_MULTIMESH_COMMAND_STRIDE, 1, 0);
+				}
 			} else {
 				RD::get_singleton()->draw_list_draw(draw_list, index_array_rd.is_valid(), instance_count);
 			}
@@ -1562,6 +1574,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 			RENDER_TIMESTAMP("Render OmniLight Shadows");
 			// Cube shadows are rendered in their own way.
 			for (const int &index : p_render_data->cube_shadows) {
+				gpu_view_current = index + 1 < RendererRD::GPUSceneStorage::MAX_VIEWS ? index + 1 : 0;
 				_render_shadow_pass(p_render_data->render_shadows[index].light, p_render_data->shadow_atlas, p_render_data->render_shadows[index].pass, p_render_data->render_shadows[index].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, true, true, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
 			}
 		}
@@ -1593,10 +1606,12 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 		//render directional shadows
 		for (uint32_t i = 0; i < p_render_data->directional_shadows.size(); i++) {
+			gpu_view_current = p_render_data->directional_shadows[i] + 1 < RendererRD::GPUSceneStorage::MAX_VIEWS ? p_render_data->directional_shadows[i] + 1 : 0;
 			_render_shadow_pass(p_render_data->render_shadows[p_render_data->directional_shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->directional_shadows[i]].pass, p_render_data->render_shadows[p_render_data->directional_shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, false, i == p_render_data->directional_shadows.size() - 1, false, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
 		}
 		//render positional shadows
 		for (uint32_t i = 0; i < p_render_data->shadows.size(); i++) {
+			gpu_view_current = p_render_data->shadows[i] + 1 < RendererRD::GPUSceneStorage::MAX_VIEWS ? p_render_data->shadows[i] + 1 : 0;
 			_render_shadow_pass(p_render_data->render_shadows[p_render_data->shadows[i]].light, p_render_data->shadow_atlas, p_render_data->render_shadows[p_render_data->shadows[i]].pass, p_render_data->render_shadows[p_render_data->shadows[i]].instances, lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold, i == 0, i == p_render_data->shadows.size() - 1, true, p_render_data->render_info, viewport_size, p_render_data->scene_data->cam_transform);
 		}
 
@@ -1707,6 +1722,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
 	ERR_FAIL_NULL(p_render_data);
+
+	// the GPU scene's selection for every view of this frame, before any of them is drawn
+	_gpu_scene_select(p_render_data);
 
 	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
 	ERR_FAIL_COND(rb.is_null());
@@ -2793,6 +2811,86 @@ void RenderForwardClustered::_render_shadow_pass(RID p_light, RID p_shadow_atlas
 	}
 }
 
+void RenderForwardClustered::_gpu_scene_select(const RenderDataRD *p_render_data) {
+	// The GPU scene's views this frame: the camera (0), then every shadow pass in render_shadows' order (1..), each with
+	// its pixels a metre, so each picks its own levels of detail (and the shadow passes draw their own).
+	RendererRD::GPUSceneStorage *gs = RendererRD::GPUSceneStorage::get_singleton();
+	if (gs == nullptr || render_scenario.is_null()) {
+		return;
+	}
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+	LocalVector<RendererRD::GPUSceneStorage::View> views;
+	{
+		RendererRD::GPUSceneStorage::View v;
+		const Projection &p = p_render_data->scene_data->cam_projection;
+		Vector<Plane> planes = p.get_projection_planes(p_render_data->scene_data->cam_transform);
+		for (int k = 0; k < MIN(planes.size(), 6); k++) {
+			v.planes[k] = planes[k];
+		}
+		v.plane_count = MIN(planes.size(), 6);
+		v.eye = p_render_data->scene_data->cam_transform.origin;
+		v.orthogonal = p_render_data->scene_data->cam_orthogonal;
+		Size2i size(1, 1);
+		if (p_render_data->render_buffers.is_valid()) {
+			size = p_render_data->render_buffers->get_internal_size();
+		}
+		v.pixels = 0.5f * float(MAX(size.y, 1)) * Math::abs(p.columns[1][1]);
+		v.shadow = false;
+		views.push_back(v);
+	}
+	for (int i = 0; i < p_render_data->render_shadow_count && views.size() < RendererRD::GPUSceneStorage::MAX_VIEWS; i++) {
+		RID li = p_render_data->render_shadows[i].light;
+		const int pass = p_render_data->render_shadows[i].pass;
+		RID base = light_storage->light_instance_get_base_light(li);
+		RSE::LightType type = light_storage->light_get_type(base);
+		RendererRD::GPUSceneStorage::View v;
+		v.shadow = true;
+		float rect = 1024.0f;
+		Projection proj;
+		Transform3D xf;
+		bool planes_ok = true;
+		if (type == RSE::LIGHT_DIRECTIONAL) {
+			proj = light_storage->light_instance_get_shadow_camera(li, pass);
+			xf = light_storage->light_instance_get_shadow_transform(li, pass);
+			rect = float(light_storage->directional_shadow_get_size());
+			if (light_storage->light_directional_get_shadow_mode(base) != RSE::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL) {
+				rect *= 0.5f;
+			}
+			v.orthogonal = true;
+		} else {
+			if (p_render_data->shadow_atlas.is_valid() && light_storage->owns_shadow_atlas(p_render_data->shadow_atlas) && light_storage->shadow_atlas_owns_light_instance(p_render_data->shadow_atlas, li)) {
+				uint32_t key = light_storage->shadow_atlas_get_light_instance_key(p_render_data->shadow_atlas, li);
+				uint32_t quadrant = (key >> RendererRD::LightStorage::QUADRANT_SHIFT) & 0x3;
+				uint32_t subdivision = MAX(1u, light_storage->shadow_atlas_get_quadrant_subdivision(p_render_data->shadow_atlas, quadrant));
+				rect = float((light_storage->shadow_atlas_get_size(p_render_data->shadow_atlas) >> 1) / subdivision);
+			}
+			const bool cube = type == RSE::LIGHT_OMNI && light_storage->light_omni_get_shadow_mode(base) == RSE::LIGHT_OMNI_SHADOW_CUBE;
+			proj = light_storage->light_instance_get_shadow_camera(li, cube ? pass : 0);
+			xf = light_storage->light_instance_get_shadow_transform(li, cube ? pass : 0);
+			if (cube) {
+				rect *= 0.5f;
+			}
+			// (dual paraboloid and area shadows aren't a frustum: no planes, levels by distance from the light)
+			planes_ok = type == RSE::LIGHT_SPOT || cube;
+			v.orthogonal = false;
+		}
+		v.eye = xf.origin;
+		v.pixels = 0.5f * rect * (planes_ok || v.orthogonal ? Math::abs(proj.columns[1][1]) : 1.0f);
+		if (planes_ok) {
+			Vector<Plane> planes = proj.get_projection_planes(xf);
+			// (no near plane: casters between the light and it still cast, pancaked onto it)
+			v.plane_count = 0;
+			for (int k = 1; k < MIN(planes.size(), 6); k++) {
+				v.planes[v.plane_count++] = planes[k];
+			}
+		} else {
+			v.plane_count = 0;
+		}
+		views.push_back(v);
+	}
+	gs->select(render_scenario, views);
+}
+
 void RenderForwardClustered::_render_shadow_begin() {
 	scene_state.shadow_passes.clear();
 	RD::get_singleton()->draw_command_begin_label("Shadow Setup");
@@ -2874,6 +2972,7 @@ void RenderForwardClustered::_render_shadow_append(RID p_framebuffer, const Page
 		shadow_pass.rect = p_rect;
 
 		shadow_pass.uniform_buffer_index = uniform_buffer_index;
+		shadow_pass.gpu_view = gpu_view_current;
 
 		scene_state.shadow_passes.push_back(shadow_pass);
 	}
@@ -2900,6 +2999,7 @@ void RenderForwardClustered::_render_shadow_end() {
 
 	for (SceneState::ShadowPass &shadow_pass : scene_state.shadow_passes) {
 		RenderListParameters render_list_parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr() + shadow_pass.element_from, render_list[RENDER_LIST_SECONDARY].element_info.ptr() + shadow_pass.element_from, shadow_pass.element_count, shadow_pass.flip_cull, shadow_pass.pass_mode, 0, true, false, shadow_pass.rp_uniform_set, false, Vector2(), shadow_pass.lod_distance_multiplier, shadow_pass.screen_mesh_lod_threshold, 1, shadow_pass.element_from);
+		render_list_parameters.gpu_view = shadow_pass.gpu_view;
 		_render_list_with_draw_list(&render_list_parameters, shadow_pass.framebuffer, shadow_pass.clear_depth ? RD::DRAW_CLEAR_DEPTH : RD::DRAW_DEFAULT_ALL, Vector<Color>(), 0.0f, 0, shadow_pass.rect);
 	}
 

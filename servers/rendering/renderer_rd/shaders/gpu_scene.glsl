@@ -1,0 +1,433 @@
+#[compute]
+
+#version 450
+
+#VERSION_DEFINES
+
+// The GPU scene's selection (servers/rendering/renderer_rd/storage_rd/gpu_scene_storage.h): for every view of a
+// frame (the camera, each shadow pass) every instance's level of detail is picked by its measured error on screen and
+// appended to that level's draws, all on the GPU. Modes, one dispatch each, in order:
+//   MODE_COUNT  a thread per instance: count the draws of its level per (view, piece)
+//   MODE_SCAN   a workgroup per segment (view, batch): the segment's instance total
+//   MODE_TOP    one workgroup: each segment's first instance in the shared output buffer
+//   MODE_EMIT   a workgroup per segment: its compacted indirect commands, their count, each piece's write cursor
+//   MODE_WRITE  a thread per instance: the same choices again, written out (transform x the level's local, custom)
+
+#if defined(MODE_SCAN) || defined(MODE_TOP) || defined(MODE_EMIT)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+#define MAX_VIEWS 16
+#define FLAG_DISABLED 1u
+#define FLAG_STANDIN 2u
+#define NO_GROUP 0xFFFFFFFFu
+
+struct Instance {
+	vec4 xf[3]; // rows of the 3x4 transform (a MultiMesh's layout)
+	vec4 custom;
+	uint archetype;
+	uint group;
+	uint flags;
+	uint pad;
+};
+
+struct Archetype {
+	vec4 sphere; // local centre, radius
+	uint first_level;
+	uint level_count;
+	uint flags;
+	uint pad;
+};
+
+struct Level {
+	float error; // metres
+	uint first_draw;
+	uint draw_count;
+	uint has_local;
+	vec4 local[3];
+};
+
+struct Piece {
+	uint index_count;
+	uint first_index;
+	int vertex_offset;
+	uint batch;
+};
+
+struct Group {
+	vec4 sphere; // world centre, radius
+	float error;
+	uint parent;
+	uint pad0;
+	uint pad1;
+};
+
+struct Batch {
+	uint first_piece;
+	uint piece_count;
+	uint view_mask;
+	uint pad;
+};
+
+struct View {
+	vec4 planes[6]; // xyz outward normal, w distance: outside where dot(n, p) - w > radius
+	vec4 eye; // xyz eye position, w: 1 orthographic
+	vec4 lod; // x: pixels a metre at unit distance (or a metre, orthographic), y: the error threshold (pixels), z: planes used
+	vec4 pad;
+};
+
+layout(set = 0, binding = 0, std430) restrict readonly buffer Instances {
+	Instance data[];
+}
+instances;
+
+layout(set = 0, binding = 1, std430) restrict readonly buffer Archetypes {
+	Archetype data[];
+}
+archetypes;
+
+layout(set = 0, binding = 2, std430) restrict readonly buffer Levels {
+	Level data[];
+}
+levels;
+
+layout(set = 0, binding = 3, std430) restrict readonly buffer Draws {
+	uint data[]; // the global piece of each level's draw
+}
+draws;
+
+layout(set = 0, binding = 4, std430) restrict readonly buffer Pieces {
+	Piece data[];
+}
+pieces;
+
+layout(set = 0, binding = 5, std430) restrict readonly buffer Groups {
+	Group data[];
+}
+groups;
+
+layout(set = 0, binding = 6, std430) restrict readonly buffer Batches {
+	Batch data[];
+}
+batches;
+
+layout(set = 0, binding = 7, std430) restrict readonly buffer Views {
+	View data[];
+}
+views;
+
+// per (view, global piece): MODE_COUNT's counts; MODE_EMIT turns them into write cursors (first instance)
+layout(set = 0, binding = 8, std430) restrict buffer Counts {
+	uint data[];
+}
+counts;
+
+// per segment (view * batch_count + batch): x instance total, y first instance (MODE_TOP)
+layout(set = 0, binding = 9, std430) restrict buffer Segments {
+	uvec2 data[];
+}
+segments;
+
+// per (view, global piece): indirect commands (index count, instance count, first index, vertex offset, first instance),
+// compacted to the front of each segment's range
+layout(set = 0, binding = 10, std430) restrict buffer Commands {
+	uint data[];
+}
+commands;
+
+// per segment: the number of commands drawn
+layout(set = 0, binding = 11, std430) restrict buffer DrawCounts {
+	uint data[];
+}
+draw_counts;
+
+layout(set = 0, binding = 12, std430) restrict buffer Output {
+	vec4 data[]; // 4 a written instance: the transform's rows, custom
+}
+outputs;
+
+// x: instances drawn (all views), y: overflowed (instances that didn't fit), z..: per view drawn
+layout(set = 0, binding = 13, std430) restrict buffer Stats {
+	uint data[];
+}
+stats;
+
+layout(push_constant, std430) uniform Params {
+	uint instance_count;
+	uint view_count;
+	uint piece_total;
+	uint batch_count;
+	uint capacity;
+	uint group_count;
+	uint pad0;
+	uint pad1;
+}
+params;
+
+#if defined(MODE_COUNT) || defined(MODE_WRITE)
+
+float view_scale(View v, vec3 c, float r) {
+	// pixels a metre of error covers there
+	if (v.eye.w > 0.5) {
+		return v.lod.x;
+	}
+	return v.lod.x / max(distance(v.eye.xyz, c) - r, 0.05);
+}
+
+bool in_view(View v, vec3 c, float r) {
+	uint n = uint(v.lod.z);
+	for (uint i = 0u; i < n; i++) {
+		if (dot(v.planes[i].xyz, c) - v.planes[i].w > r) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool group_collapsed(uint g, View v) {
+	Group gr = groups.data[g];
+	return gr.error * view_scale(v, gr.sphere.xyz, gr.sphere.w) <= v.lod.y;
+}
+
+// Whether the instance draws at all in this view, by its groups: an ordinary one only where none of its groups is
+// collapsed; a stand-in only where its own group is and none above it.
+bool group_allows(Instance inst, View v) {
+	uint g = inst.group;
+	if (g == NO_GROUP || g >= params.group_count) {
+		return true;
+	}
+	bool standin = (inst.flags & FLAG_STANDIN) != 0u;
+	if (standin) {
+		if (!group_collapsed(g, v)) {
+			return false;
+		}
+		g = groups.data[g].parent;
+	}
+	for (uint k = 0u; k < 8u && g != NO_GROUP && g < params.group_count; k++) {
+		if (group_collapsed(g, v)) {
+			return false;
+		}
+		g = groups.data[g].parent;
+	}
+	return true;
+}
+
+// The level drawn in view v (-1: none).
+int pick(Instance inst, Archetype a, uint vi, vec3 c, float r, float s) {
+	View v = views.data[vi];
+	if (!in_view(v, c, r)) {
+		return -1;
+	}
+	if (!group_allows(inst, v)) {
+		return -1;
+	}
+	float allow = v.lod.y / (view_scale(v, c, r) * s); // metres of error allowed
+	int l = 0;
+	for (uint j = 1u; j < a.level_count; j++) {
+		if (levels.data[a.first_level + j].error <= allow) {
+			l = int(j);
+		}
+	}
+	return l;
+}
+
+void main() {
+	uint i = gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+	if (i >= params.instance_count) {
+		return;
+	}
+	Instance inst = instances.data[i];
+	if ((inst.flags & FLAG_DISABLED) != 0u) {
+		return;
+	}
+	Archetype a = archetypes.data[inst.archetype];
+	vec3 c = vec3(dot(inst.xf[0], vec4(a.sphere.xyz, 1.0)), dot(inst.xf[1], vec4(a.sphere.xyz, 1.0)), dot(inst.xf[2], vec4(a.sphere.xyz, 1.0)));
+	vec3 bx = vec3(inst.xf[0].x, inst.xf[1].x, inst.xf[2].x);
+	vec3 by = vec3(inst.xf[0].y, inst.xf[1].y, inst.xf[2].y);
+	vec3 bz = vec3(inst.xf[0].z, inst.xf[1].z, inst.xf[2].z);
+	float s = sqrt(max(dot(bx, bx), max(dot(by, by), dot(bz, bz))));
+	float r = a.sphere.w * s;
+
+	for (uint vi = 0u; vi < params.view_count; vi++) {
+		int l = pick(inst, a, vi, c, r, s);
+		if (l < 0) {
+			continue;
+		}
+		Level lv = levels.data[a.first_level + uint(l)];
+		for (uint d = 0u; d < lv.draw_count; d++) {
+			uint g = draws.data[lv.first_draw + d];
+			Piece p = pieces.data[g];
+			if ((batches.data[p.batch].view_mask & (1u << vi)) == 0u) {
+				continue;
+			}
+			uint e = vi * params.piece_total + g;
+#ifdef MODE_COUNT
+			atomicAdd(counts.data[e], 1u);
+#else
+			uint slot = atomicAdd(counts.data[e], 1u);
+			if (slot >= params.capacity) {
+				atomicAdd(stats.data[1], 1u);
+				continue;
+			}
+			vec4 r0 = inst.xf[0], r1 = inst.xf[1], r2 = inst.xf[2];
+			if (lv.has_local != 0u) {
+				// out = inst * local (both 3x4 row-major with an implied 0 0 0 1 row)
+				mat4 A = mat4(inst.xf[0], inst.xf[1], inst.xf[2], vec4(0.0, 0.0, 0.0, 1.0)); // rows as columns: A = M^T
+				mat4 B = mat4(lv.local[0], lv.local[1], lv.local[2], vec4(0.0, 0.0, 0.0, 1.0));
+				mat4 P = B * A; // (M L)^T = L^T M^T
+				r0 = P[0];
+				r1 = P[1];
+				r2 = P[2];
+			}
+			uint o = slot * 4u;
+			outputs.data[o + 0u] = r0;
+			outputs.data[o + 1u] = r1;
+			outputs.data[o + 2u] = r2;
+			outputs.data[o + 3u] = inst.custom;
+#endif
+		}
+	}
+}
+
+#endif
+
+#ifdef MODE_SCAN
+
+shared uint partial[256];
+
+void main() {
+	uint seg = gl_WorkGroupID.x; // view * batch_count + batch
+	uint vi = seg / params.batch_count;
+	uint b = seg % params.batch_count;
+	Batch bt = batches.data[b];
+	uint base = vi * params.piece_total + bt.first_piece;
+	uint sum = 0u;
+	for (uint k = gl_LocalInvocationID.x; k < bt.piece_count; k += 256u) {
+		sum += counts.data[base + k];
+	}
+	partial[gl_LocalInvocationID.x] = sum;
+	barrier();
+	for (uint w = 128u; w > 0u; w >>= 1u) {
+		if (gl_LocalInvocationID.x < w) {
+			partial[gl_LocalInvocationID.x] += partial[gl_LocalInvocationID.x + w];
+		}
+		barrier();
+	}
+	if (gl_LocalInvocationID.x == 0u) {
+		segments.data[seg].x = partial[0];
+	}
+}
+
+#endif
+
+#ifdef MODE_TOP
+
+shared uint partial[256];
+
+void main() {
+	// each segment's first instance: an exclusive scan over every segment, in order
+	uint n = params.view_count * params.batch_count;
+	uint t = gl_LocalInvocationID.x;
+	uint per = (n + 255u) / 256u;
+	uint lo = t * per;
+	uint hi = min(lo + per, n);
+	uint sum = 0u;
+	for (uint k = lo; k < hi; k++) {
+		sum += segments.data[k].x;
+	}
+	partial[t] = sum;
+	barrier();
+	// (Hillis-Steele inclusive scan of the 256 partial sums)
+	for (uint w = 1u; w < 256u; w <<= 1u) {
+		uint add = t >= w ? partial[t - w] : 0u;
+		barrier();
+		partial[t] += add;
+		barrier();
+	}
+	uint run = t > 0u ? partial[t - 1u] : 0u;
+	for (uint k = lo; k < hi; k++) {
+		segments.data[k].y = run;
+		run += segments.data[k].x;
+	}
+	if (t == 255u) {
+		uint total = partial[255];
+		stats.data[0] = min(total, params.capacity);
+	}
+	if (t < params.view_count) {
+		uint v_total = 0u;
+		for (uint b = 0u; b < params.batch_count; b++) {
+			v_total += segments.data[t * params.batch_count + b].x;
+		}
+		stats.data[2u + t] = v_total;
+	}
+}
+
+#endif
+
+#ifdef MODE_EMIT
+
+shared uint s_cnt[256];
+shared uint s_nz[256];
+shared uint carry_cnt;
+shared uint carry_nz;
+
+void main() {
+	uint seg = gl_WorkGroupID.x;
+	uint vi = seg / params.batch_count;
+	uint b = seg % params.batch_count;
+	Batch bt = batches.data[b];
+	uint base = vi * params.piece_total + bt.first_piece;
+	uint first = segments.data[seg].y;
+	uint t = gl_LocalInvocationID.x;
+	if (t == 0u) {
+		carry_cnt = 0u;
+		carry_nz = 0u;
+	}
+	barrier();
+	for (uint k0 = 0u; k0 < bt.piece_count; k0 += 256u) {
+		uint k = k0 + t;
+		uint c = k < bt.piece_count ? counts.data[base + k] : 0u;
+		s_cnt[t] = c;
+		s_nz[t] = c > 0u ? 1u : 0u;
+		barrier();
+		for (uint w = 1u; w < 256u; w <<= 1u) {
+			uint ac = t >= w ? s_cnt[t - w] : 0u;
+			uint an = t >= w ? s_nz[t - w] : 0u;
+			barrier();
+			s_cnt[t] += ac;
+			s_nz[t] += an;
+			barrier();
+		}
+		if (k < bt.piece_count) {
+			uint at = first + carry_cnt + s_cnt[t] - c; // this piece's first instance
+			counts.data[base + k] = at; // (MODE_WRITE's cursor)
+			if (c > 0u) {
+				uint visible = at >= params.capacity ? 0u : min(c, params.capacity - at);
+				uint slot = base + carry_nz + s_nz[t] - 1u;
+				Piece p = pieces.data[bt.first_piece + k];
+				commands.data[slot * 5u + 0u] = p.index_count;
+				commands.data[slot * 5u + 1u] = visible;
+				commands.data[slot * 5u + 2u] = p.first_index;
+				commands.data[slot * 5u + 3u] = uint(p.vertex_offset);
+				commands.data[slot * 5u + 4u] = at;
+			}
+		}
+		barrier();
+		if (t == 255u) {
+			carry_cnt += s_cnt[255];
+			carry_nz += s_nz[255];
+		}
+		barrier();
+	}
+	if (t == 0u) {
+		draw_counts.data[seg] = carry_nz;
+	}
+	// (the rest of the segment's commands drawn empty: without indirect counts every one of them is drawn)
+	for (uint k = carry_nz + t; k < bt.piece_count; k += 256u) {
+		commands.data[(base + k) * 5u + 1u] = 0u;
+	}
+}
+
+#endif
