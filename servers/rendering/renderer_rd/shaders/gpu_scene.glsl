@@ -175,6 +175,13 @@ layout(set = 0, binding = 16, std430) restrict buffer Stamps {
 }
 stamps;
 
+// per instance: MODE_COUNT's picks, 4 bits a view (0 none, else the level + 1; x views 0-7, y views 8-15), which
+// MODE_WRITE reads instead of working them out again
+layout(set = 0, binding = 17, std430) restrict buffer Picks {
+	uvec2 data[];
+}
+picks;
+
 layout(push_constant, std430) uniform Params {
 	uint instance_count;
 	uint view_count;
@@ -243,25 +250,22 @@ bool group_allows(Instance inst, View v) {
 
 // Whether the camera's occlusion buffer hides the sphere (Godot's own test: RendererSceneOcclusionCull::HZBuffer).
 bool hzb_hides(vec3 c, float r) {
-	float dist = distance(occ.cam.xyz, c);
-	if (dist <= r * 1.7321) {
+	vec4 v = occ.view * vec4(c, 1.0);
+	float zn = -v.z - r; // (the sphere's nearest depth along the view)
+	if (zn < occ.cam.w) {
 		return false;
 	}
-	float min_depth = dist - r * 1.7321; // (the box round the sphere: its nearest corner)
-	vec2 mn = vec2(1e9), mx = vec2(-1e9);
-	for (int j = 0; j < 8; j++) {
-		vec3 corner = c + vec3((j & 4) != 0 ? -r : r, (j & 2) != 0 ? -r : r, (j & 1) != 0 ? -r : r);
-		vec4 v = occ.view * vec4(corner, 1.0);
-		if (-v.z < occ.cam.w) {
-			return false;
-		}
-		vec4 p = occ.proj * v;
-		vec2 n = p.xy / p.w * 0.5 + 0.5;
-		mn = min(mn, n);
-		mx = max(mx, n);
+	float min_depth = length(v.xyz) - r;
+	// its screen rect: the centre's projection and the radius at the nearest depth, a tenth wider (off axis a
+	// sphere's outline is an ellipse a little off its centre's projection)
+	vec4 p = occ.proj * v;
+	vec2 n = p.xy / p.w * 0.5 + 0.5;
+	vec2 ext = vec2(abs(occ.proj[0][0]), abs(occ.proj[1][1])) * (r * 1.1 / zn) * 0.5;
+	vec2 mn = clamp(n - ext, 0.0, 1.0);
+	vec2 mx = clamp(n + ext, 0.0, 1.0);
+	if (any(greaterThanEqual(mn, mx))) {
+		return false; // (off screen: the frustum's business)
 	}
-	mn = clamp(mn, 0.0, 1.0);
-	mx = clamp(mx, 0.0, 1.0);
 	uvec4 m0 = occ.mips[0];
 	vec2 diag = (mx - mn) * vec2(m0.yz);
 	int lod = clamp(int(ceil(log2(max(max(diag.x, diag.y), 1.0)))), 0, int(params.occlusion) - 1);
@@ -318,8 +322,19 @@ void main() {
 	if (i >= params.instance_count) {
 		return;
 	}
+#ifdef MODE_WRITE
+	uvec2 pk = picks.data[i];
+	if (pk.x == 0u && pk.y == 0u) {
+		return; // (drawn in no view: nothing more read)
+	}
+#else
+	uvec2 pk = uvec2(0u);
+#endif
 	Instance inst = instances.data[i];
 	if ((inst.flags & FLAG_DISABLED) != 0u) {
+#ifdef MODE_COUNT
+		picks.data[i] = uvec2(0u);
+#endif
 		return;
 	}
 	Archetype a = archetypes.data[inst.archetype];
@@ -334,10 +349,23 @@ void main() {
 		if ((params.view_mask & (1u << vi)) == 0u) {
 			continue;
 		}
+#ifdef MODE_COUNT
 		int l = pick(inst, a, vi, c, r, s);
 		if (l < 0) {
 			continue;
 		}
+		uint bits = uint(min(l + 1, 15)) << ((vi & 7u) * 4u);
+		if (vi < 8u) {
+			pk.x |= bits;
+		} else {
+			pk.y |= bits;
+		}
+#else
+		int l = int(((vi < 8u ? pk.x : pk.y) >> ((vi & 7u) * 4u)) & 15u) - 1;
+		if (l < 0) {
+			continue;
+		}
+#endif
 		Level lv = levels.data[a.first_level + uint(l)];
 		for (uint d = 0u; d < lv.draw_count; d++) {
 			uint g = draws.data[lv.first_draw + d];
@@ -372,6 +400,9 @@ void main() {
 #endif
 		}
 	}
+#ifdef MODE_COUNT
+	picks.data[i] = pk;
+#endif
 }
 
 #endif

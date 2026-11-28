@@ -465,6 +465,7 @@ public:
 	FUNCRIDSPLIT(gpu_scene)
 	FUNC2(gpu_scene_set_scenario, RID, RID)
 	FUNC4R(int, gpu_scene_add_batch, RID, RID, const Vector<int32_t> &, int)
+	FUNC5R(int, gpu_scene_add_surface_batch, RID, RID, int, const Vector<int32_t> &, int)
 	FUNC6(gpu_scene_set_archetypes, RID, const Vector<float> &, const Vector<int32_t> &, const Vector<float> &, const Vector<int32_t> &, const Vector<int32_t> &)
 	FUNC4(gpu_scene_set_instances, RID, int, const Vector<float> &, const Vector<int32_t> &)
 	FUNC2(gpu_scene_set_instance_count, RID, int)

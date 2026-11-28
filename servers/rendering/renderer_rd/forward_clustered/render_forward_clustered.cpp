@@ -611,12 +611,12 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 				RD::get_singleton()->draw_list_draw(draw_list, false, mesh_storage->mesh_surface_get_vertex_count(mesh_surface), instance_count * 6);
 			} else if (indirect) {
 				RID gpu_scene;
-				uint32_t gpu_batch = 0;
+				int32_t gpu_batch = -1;
 				RID gs_commands, gs_count;
 				uint32_t gs_offset = 0, gs_count_offset = 0, gs_max = 0;
-				if (mesh_storage->multimesh_get_gpu_scene(surf->owner->data->base, gpu_scene, gpu_batch)) {
+				if (mesh_storage->multimesh_get_gpu_scene(surf->owner->data->base, surf->surface_index, gpu_scene, gpu_batch)) {
 					// a GPU scene's batch: this view's compacted commands, as many as the GPU counted
-					if (index_array_rd.is_valid() && RendererRD::GPUSceneStorage::get_singleton()->get_draw(gpu_scene, gpu_batch, p_params->gpu_view, gs_commands, gs_offset, gs_count, gs_count_offset, gs_max)) {
+					if (gpu_batch >= 0 && index_array_rd.is_valid() && RendererRD::GPUSceneStorage::get_singleton()->get_draw(gpu_scene, gpu_batch, p_params->gpu_view, gs_commands, gs_offset, gs_count, gs_count_offset, gs_max)) {
 						RD::get_singleton()->draw_list_draw_indexed_indirect_count(draw_list, gs_commands, gs_offset, gs_count, gs_count_offset, gs_max, 20);
 					}
 				} else {
@@ -2897,7 +2897,9 @@ void RenderForwardClustered::_gpu_scene_select(const RenderDataRD *p_render_data
 		occ.cam = render_occlusion_cam;
 		occ.proj = render_occlusion_proj;
 	}
+	RENDER_TIMESTAMP("> GPU Scene Select");
 	gs->select(render_scenario, views, occ);
+	RENDER_TIMESTAMP("< GPU Scene Select");
 }
 
 void RenderForwardClustered::_render_shadow_begin() {

@@ -82,12 +82,12 @@ void GPUSceneStorage::scene_free(RID p_rid) {
 	MeshStorage *ms = MeshStorage::get_singleton();
 	for (const Batch &b : s->batches) {
 		if (ms && ms->owns_multimesh(b.multimesh)) {
-			ms->_multimesh_set_gpu_scene(b.multimesh, RID(), 0, RID());
+			ms->_multimesh_set_gpu_scene(b.multimesh, RID(), 0, -1, RID());
 		}
 	}
 	RID *bufs[] = { &s->b_instances, &s->b_archetypes, &s->b_levels, &s->b_draws, &s->b_pieces, &s->b_groups, &s->b_batches,
 		&s->b_views, &s->b_counts, &s->b_segments, &s->b_commands, &s->b_draw_counts, &s->b_output, &s->b_stats, &s->b_occ,
-		&s->b_hzb, &s->b_stamps };
+		&s->b_hzb, &s->b_stamps, &s->b_picks };
 	for (RID *b : bufs) {
 		_free_buffer(*b); // (the uniform sets go with them)
 	}
@@ -101,7 +101,7 @@ void GPUSceneStorage::scene_set_scenario(RID p_scene, RID p_scenario) {
 	s->scenario = p_scenario;
 }
 
-int GPUSceneStorage::scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode) {
+int GPUSceneStorage::scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode, int p_surface) {
 	Scene *s = scene_owner.get_or_null(p_scene);
 	ERR_FAIL_NULL_V(s, -1);
 	MeshStorage *ms = MeshStorage::get_singleton();
@@ -109,6 +109,7 @@ int GPUSceneStorage::scene_add_batch(RID p_scene, RID p_multimesh, const Vector<
 	ERR_FAIL_COND_V_MSG(p_pieces.size() % 3 != 0 || p_pieces.is_empty(), -1, "GPU scene batch: pieces are (index count, first index, vertex offset) triples.");
 	Batch b;
 	b.multimesh = p_multimesh;
+	b.surface = (uint32_t)MAX(p_surface, 0);
 	b.first_piece = s->piece_total;
 	b.piece_count = p_pieces.size() / 3;
 	b.shadow_mode = p_shadow_mode;
@@ -302,7 +303,7 @@ void GPUSceneStorage::scene_set_capacity(RID p_scene, int p_instances) {
 	MeshStorage *ms = MeshStorage::get_singleton();
 	for (uint32_t i = 0; i < s->batches.size(); i++) {
 		if (ms->owns_multimesh(s->batches[i].multimesh)) {
-			ms->_multimesh_set_gpu_scene(s->batches[i].multimesh, p_scene, i, s->b_output);
+			ms->_multimesh_set_gpu_scene(s->batches[i].multimesh, p_scene, s->batches[i].surface, i, s->b_output);
 		}
 	}
 	s->sets_dirty = true;
@@ -467,13 +468,16 @@ void GPUSceneStorage::_update_sets(Scene *s) {
 	}
 	if (s->b_stamps.is_null() || s->stamp_capacity < s->instance_capacity) {
 		_free_buffer(s->b_stamps);
+		_free_buffer(s->b_picks);
 		s->stamp_capacity = MAX(s->instance_capacity, 1024u);
 		s->b_stamps = _storage(Vector<uint8_t>(), s->stamp_capacity * 4);
+		s->b_picks = _storage(Vector<uint8_t>(), s->stamp_capacity * 8);
 	}
-	RID bufs[17] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
-		s->b_counts, s->b_segments, s->b_commands, s->b_draw_counts, s->b_output, s->b_stats, s->b_occ, s->b_hzb, s->b_stamps };
+	RID bufs[18] = { s->b_instances, s->b_archetypes, s->b_levels, s->b_draws, s->b_pieces, s->b_groups, s->b_batches, s->b_views,
+		s->b_counts, s->b_segments, s->b_commands, s->b_draw_counts, s->b_output, s->b_stats, s->b_occ, s->b_hzb, s->b_stamps,
+		s->b_picks };
 	Vector<RD::Uniform> uniforms;
-	for (int i = 0; i < 17; i++) {
+	for (int i = 0; i < 18; i++) {
 		RD::Uniform u;
 		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
 		u.binding = i;
@@ -505,7 +509,7 @@ void GPUSceneStorage::select(RID p_scenario, const LocalVector<View> &p_views, c
 			MeshStorage *ms = MeshStorage::get_singleton();
 			for (uint32_t i = 0; i < s->batches.size(); i++) {
 				if (ms->owns_multimesh(s->batches[i].multimesh)) {
-					ms->_multimesh_set_gpu_scene(s->batches[i].multimesh, rid, i, s->b_output);
+					ms->_multimesh_set_gpu_scene(s->batches[i].multimesh, rid, s->batches[i].surface, i, s->b_output);
 				}
 			}
 		}

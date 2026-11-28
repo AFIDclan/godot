@@ -292,6 +292,7 @@ public:
 	virtual RID gpu_scene_create() = 0;
 	virtual void gpu_scene_set_scenario(RID p_scene, RID p_scenario) = 0;
 	virtual int gpu_scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode) = 0;
+	virtual int gpu_scene_add_surface_batch(RID p_scene, RID p_multimesh, int p_surface, const Vector<int32_t> &p_pieces, int p_shadow_mode) = 0;
 	virtual void gpu_scene_set_archetypes(RID p_scene, const Vector<float> &p_spheres, const Vector<int32_t> &p_archetype_levels, const Vector<float> &p_level_data, const Vector<int32_t> &p_level_draws, const Vector<int32_t> &p_draws) = 0;
 	virtual void gpu_scene_set_instances(RID p_scene, int p_first, const Vector<float> &p_data, const Vector<int32_t> &p_meta) = 0;
 	virtual void gpu_scene_set_instance_count(RID p_scene, int p_count) = 0;

@@ -259,7 +259,7 @@ private:
 		RID command_buffer; //used if indirect setting is used
 
 		RID gpu_scene; // (a GPU scene's batch: its instances in external_buffer, its draws the scene's)
-		uint32_t gpu_batch = 0;
+		LocalVector<int32_t> gpu_batches; // (per surface: its batch in gpu_scene, -1 none: not drawn)
 		RID external_buffer;
 
 		bool dirty = false;
@@ -700,6 +700,7 @@ public:
 	virtual void gpu_scene_initialize(RID p_rid) override { gpu_scene->scene_initialize(p_rid); }
 	virtual void gpu_scene_set_scenario(RID p_scene, RID p_scenario) override { gpu_scene->scene_set_scenario(p_scene, p_scenario); }
 	virtual int gpu_scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode) override { return gpu_scene->scene_add_batch(p_scene, p_multimesh, p_pieces, p_shadow_mode); }
+	virtual int gpu_scene_add_surface_batch(RID p_scene, RID p_multimesh, int p_surface, const Vector<int32_t> &p_pieces, int p_shadow_mode) override { return gpu_scene->scene_add_batch(p_scene, p_multimesh, p_pieces, p_shadow_mode, p_surface); }
 	virtual void gpu_scene_set_archetypes(RID p_scene, const Vector<float> &p_spheres, const Vector<int32_t> &p_archetype_levels, const Vector<float> &p_level_data, const Vector<int32_t> &p_level_draws, const Vector<int32_t> &p_draws) override { gpu_scene->scene_set_archetypes(p_scene, p_spheres, p_archetype_levels, p_level_data, p_level_draws, p_draws); }
 	virtual void gpu_scene_set_instances(RID p_scene, int p_first, const Vector<float> &p_data, const Vector<int32_t> &p_meta) override { gpu_scene->scene_set_instances(p_scene, p_first, p_data, p_meta); }
 	virtual void gpu_scene_set_instance_count(RID p_scene, int p_count) override { gpu_scene->scene_set_instance_count(p_scene, p_count); }
@@ -710,14 +711,15 @@ public:
 	virtual Dictionary gpu_scene_get_stats(RID p_scene) const override { return gpu_scene->scene_get_stats(p_scene); }
 
 	// A MultiMesh drawn by a GPU scene: its instances are the scene's output buffer, its draws the scene's commands.
-	void _multimesh_set_gpu_scene(RID p_multimesh, RID p_scene, uint32_t p_batch, RID p_buffer);
-	_FORCE_INLINE_ bool multimesh_get_gpu_scene(RID p_multimesh, RID &r_scene, uint32_t &r_batch) const {
+	void _multimesh_set_gpu_scene(RID p_multimesh, RID p_scene, uint32_t p_surface, int32_t p_batch, RID p_buffer);
+	// (true: the multimesh is a GPU scene's; r_batch -1: this surface isn't drawn)
+	_FORCE_INLINE_ bool multimesh_get_gpu_scene(RID p_multimesh, uint32_t p_surface, RID &r_scene, int32_t &r_batch) const {
 		MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 		if (multimesh == nullptr || multimesh->gpu_scene.is_null()) {
 			return false;
 		}
 		r_scene = multimesh->gpu_scene;
-		r_batch = multimesh->gpu_batch;
+		r_batch = p_surface < multimesh->gpu_batches.size() ? multimesh->gpu_batches[p_surface] : -1;
 		return true;
 	}
 

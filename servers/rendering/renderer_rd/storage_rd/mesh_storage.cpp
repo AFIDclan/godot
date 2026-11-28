@@ -2156,14 +2156,24 @@ void MeshStorage::_multimesh_set_buffer(RID p_multimesh, const Vector<float> &p_
 	}
 }
 
-void MeshStorage::_multimesh_set_gpu_scene(RID p_multimesh, RID p_scene, uint32_t p_batch, RID p_buffer) {
+void MeshStorage::_multimesh_set_gpu_scene(RID p_multimesh, RID p_scene, uint32_t p_surface, int32_t p_batch, RID p_buffer) {
 	MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
 	ERR_FAIL_NULL(multimesh);
-	if (multimesh->gpu_scene == p_scene && multimesh->gpu_batch == p_batch && multimesh->external_buffer == p_buffer) {
-		return;
+	if (p_scene.is_null()) {
+		multimesh->gpu_batches.clear();
+	} else {
+		while (multimesh->gpu_batches.size() <= p_surface) {
+			multimesh->gpu_batches.push_back(-1);
+		}
+		if (multimesh->gpu_scene == p_scene && multimesh->gpu_batches[p_surface] == p_batch && multimesh->external_buffer == p_buffer) {
+			return;
+		}
+		multimesh->gpu_batches[p_surface] = p_batch;
+	}
+	if (multimesh->gpu_scene == p_scene && multimesh->external_buffer == p_buffer) {
+		return; // (another surface of the same scene's: the uniform set stands)
 	}
 	multimesh->gpu_scene = p_scene;
-	multimesh->gpu_batch = p_batch;
 	multimesh->external_buffer = p_buffer;
 	if (multimesh->uniform_set_3d.is_valid() && RD::get_singleton()->uniform_set_is_valid(multimesh->uniform_set_3d)) {
 		RD::get_singleton()->free_rid(multimesh->uniform_set_3d);

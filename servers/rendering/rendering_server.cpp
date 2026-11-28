@@ -2509,6 +2509,7 @@ void RenderingServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("gpu_scene_create"), &RenderingServer::gpu_scene_create);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_scenario", "scene", "scenario"), &RenderingServer::gpu_scene_set_scenario);
 	ClassDB::bind_method(D_METHOD("gpu_scene_add_batch", "scene", "multimesh", "pieces", "shadow_mode"), &RenderingServer::gpu_scene_add_batch);
+	ClassDB::bind_method(D_METHOD("gpu_scene_add_surface_batch", "scene", "multimesh", "surface", "pieces", "shadow_mode"), &RenderingServer::gpu_scene_add_surface_batch);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_archetypes", "scene", "spheres", "archetype_levels", "level_data", "level_draws", "draws"), &RenderingServer::gpu_scene_set_archetypes);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_instances", "scene", "first", "data", "meta"), &RenderingServer::gpu_scene_set_instances);
 	ClassDB::bind_method(D_METHOD("gpu_scene_set_instance_count", "scene", "count"), &RenderingServer::gpu_scene_set_instance_count);

@@ -114,6 +114,7 @@ private:
 
 	struct Batch {
 		RID multimesh;
+		uint32_t surface = 0;
 		uint32_t first_piece = 0;
 		uint32_t piece_count = 0;
 		int shadow_mode = 0;
@@ -136,7 +137,7 @@ private:
 
 		RID b_instances, b_archetypes, b_levels, b_draws, b_pieces, b_groups, b_batches, b_views;
 		RID b_counts, b_segments, b_commands, b_draw_counts, b_output, b_stats;
-		RID b_occ, b_hzb, b_stamps;
+		RID b_occ, b_hzb, b_stamps, b_picks;
 		uint32_t hzb_capacity = 0;
 		uint32_t stamp_capacity = 0;
 		uint32_t occlusion_frame = 100;
@@ -174,7 +175,7 @@ public:
 	void scene_free(RID p_rid);
 
 	void scene_set_scenario(RID p_scene, RID p_scenario);
-	int scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode);
+	int scene_add_batch(RID p_scene, RID p_multimesh, const Vector<int32_t> &p_pieces, int p_shadow_mode, int p_surface = 0);
 	void scene_set_archetypes(RID p_scene, const Vector<float> &p_spheres, const Vector<int32_t> &p_archetype_levels, const Vector<float> &p_level_data, const Vector<int32_t> &p_level_draws, const Vector<int32_t> &p_draws);
 	void scene_set_instances(RID p_scene, int p_first, const Vector<float> &p_data, const Vector<int32_t> &p_meta);
 	void scene_set_instance_count(RID p_scene, int p_count);
