@@ -8687,6 +8687,16 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 		}
 	}
 
+	// (tbd: asking the driver how big the cache is means it works out all of it - with a big one, milliseconds - and this
+	// is called for every pipeline made: a thousand of them while loading, and those first met in play.)
+	if (!p_closing) {
+		const uint64_t now = OS::get_singleton()->get_ticks_msec();
+		if (now - pipeline_cache_checked_msec < 15000) {
+			return;
+		}
+		pipeline_cache_checked_msec = now;
+	}
+
 	{
 		size_t new_pipelines_cache_size = driver->pipeline_cache_query_size();
 		ERR_FAIL_COND(!new_pipelines_cache_size);
@@ -8718,9 +8728,9 @@ void RenderingDevice::update_pipeline_cache(bool p_closing) {
 void RenderingDevice::_save_pipeline_cache(void *p_data) {
 	RenderingDevice *self = static_cast<RenderingDevice *>(p_data);
 
-	self->_thread_safe_.lock();
+	// (tbd: not under the device's lock: the driver's cache is safe to read from any thread and only one save runs at a
+	// time; with it every frame drawn meanwhile waited for a couple of hundred megabytes to be copied and hashed.)
 	Vector<uint8_t> cache_blob = self->driver->pipeline_cache_serialize();
-	self->_thread_safe_.unlock();
 
 	if (cache_blob.is_empty()) {
 		return;
