@@ -7255,7 +7255,9 @@ uint64_t RenderingDeviceDriverVulkan::get_total_memory_used() {
 
 	uint64_t total_memory_used = 0;
 	for (uint32_t i = 0; i < memory_properties->memoryHeapCount; i++) {
-		total_memory_used += budgets[i].statistics.allocationBytes;
+		if (memory_properties->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+			total_memory_used += budgets[i].statistics.allocationBytes; // (the card's own memory: no staging)
+		}
 	}
 
 	return total_memory_used;

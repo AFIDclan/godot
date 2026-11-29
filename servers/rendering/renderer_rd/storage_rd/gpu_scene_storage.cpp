@@ -565,6 +565,10 @@ void GPUSceneStorage::scene_set_generator_inputs(RID p_scene, int p_generator, c
 	ERR_FAIL_INDEX(p_generator, (int)s->generators.size());
 	Generator &g = s->generators[p_generator];
 	const bool tex_changed = (int)g.textures.size() != p_textures.size();
+	bool tex_same = !tex_changed;
+	for (int i = 0; tex_same && i < p_textures.size(); i++) {
+		tex_same = g.textures[i] == RID(p_textures[i]);
+	}
 	g.textures.clear();
 	for (int i = 0; i < p_textures.size(); i++) {
 		g.textures.push_back(p_textures[i]);
@@ -576,7 +580,9 @@ void GPUSceneStorage::scene_set_generator_inputs(RID p_scene, int p_generator, c
 	if (tex_changed) {
 		g.dirty = true; // (the header declares its textures)
 	} else {
-		g.set1 = RID();
+		if (!tex_same) {
+			g.set1 = RID(); // (the same textures: the set stays, so the params can change every frame)
+		}
 		if (g.b_params.is_valid() && (uint32_t)g.params.size() * 4 <= g.params_bytes) {
 			RD::get_singleton()->buffer_update(g.b_params, 0, g.params.size() * 4, g.params.ptr());
 		} else {
