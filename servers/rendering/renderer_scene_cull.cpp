@@ -2542,7 +2542,11 @@ bool RendererSceneCull::_light_instance_update_shadow(Instance *p_instance, cons
 
 			real_t radius = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_RANGE);
 			real_t angle = RSG::light_storage->light_get_param(p_instance->base, RSE::LIGHT_PARAM_SPOT_ANGLE);
-			real_t z_near = MIN(0.025f, radius);
+			// tbd: the near plane grows with the range (1 %). The shader's depth bias is added in clip space, so
+			// in world units it is bias * distance / z_near: at 0.025 a 30 m flood's 0.12 bias lifted every
+			// shadow ~0.9 m off the floor (people's legs cast nothing, their shadows floated). Precision and the
+			// bias both scale as 1 / z_near, so a lamp's acne margin is unchanged.
+			real_t z_near = MIN(MAX(0.025f, radius * 0.01f), radius);
 
 			Projection cm;
 			cm.set_perspective(angle * 2.0, 1.0, z_near, radius);
