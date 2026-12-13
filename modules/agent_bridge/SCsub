@@ -1,0 +1,14 @@
+#!/usr/bin/env python
+from misc.utility.scons_hints import *
+
+Import("env")
+Import("env_modules")
+
+env_agent_bridge = env_modules.Clone()
+
+# The game side (every build: the registry, the debugger capture; inert unless the game runs under the editor).
+env_agent_bridge.add_source_files(env.modules_sources, "*.cpp")
+
+# The editor side (the MCP server, the Agents dock).
+if env.editor_build:
+    env_agent_bridge.add_source_files(env.modules_sources, "editor/*.cpp")
