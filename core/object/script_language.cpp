@@ -46,6 +46,7 @@ Mutex ScriptServer::languages_mutex;
 thread_local bool ScriptServer::thread_entered = false;
 
 bool ScriptServer::scripting_enabled = true;
+thread_local int ScriptServer::edit_instancing = 0;
 bool ScriptServer::reload_scripts_on_save = false;
 
 // These need to be the last static variables in this file, since we're exploiting the reverse-order destruction of static variables.

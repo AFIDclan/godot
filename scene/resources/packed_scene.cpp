@@ -153,6 +153,9 @@ static Node *_find_node_by_id(Node *p_owner, Node *p_node, int32_t p_id) {
 }
 
 Node *SceneState::instantiate(GenEditState p_edit_state) const {
+	// (tbd fork) Scripts on a scene opened for editing stay placeholders while the live world runs in the editor.
+	ScriptServer::EditInstancing edit_instancing(p_edit_state != GEN_EDIT_STATE_DISABLED);
+
 	// Nodes where instantiation failed (because something is missing.)
 	List<Node *> stray_instances;
 

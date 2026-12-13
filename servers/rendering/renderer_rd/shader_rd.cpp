@@ -258,6 +258,16 @@ void ShaderRD::_initialize_version(Version *p_version) {
 	p_version->variants.resize_initialized(variant_defines.size());
 	p_version->variant_data.resize(variant_defines.size());
 	p_version->group_compilation_tasks.resize_initialized(group_enabled.size());
+
+	if (!p_version->variant_states) {
+		p_version->variant_states = memnew_arr(std::atomic<uint8_t>, variant_defines.size());
+		p_version->abandoned = memnew(std::atomic<bool>);
+		p_version->variants_used.resize_initialized(variant_defines.size());
+	}
+	for (int i = 0; i < variant_defines.size(); i++) {
+		p_version->variant_states[i].store(Version::VARIANT_DONE);
+	}
+	p_version->abandoned->store(false);
 }
 
 void ShaderRD::_clear_version(Version *p_version) {
@@ -404,11 +414,112 @@ Vector<String> ShaderRD::_build_variant_stage_sources(uint32_t p_variant, Compil
 }
 
 void ShaderRD::_compile_variant(uint32_t p_variant, CompileData p_data) {
-	uint32_t variant = group_to_variant_map[p_data.group][p_variant];
-	if (!variants_enabled[variant]) {
-		return; // Variant is disabled, return.
+	// (those a frame waits for before this task's own)
+	for (int first : p_data.version->variants_first) {
+		if (_claim_variant(p_data.version, first)) {
+			_compile_claimed_variant(p_data.version, first);
+		}
 	}
+	const int variant = group_to_variant_map[p_data.group][p_variant];
+	if (_claim_variant(p_data.version, variant)) {
+		_compile_claimed_variant(p_data.version, variant);
+	}
+}
 
+// This thread's to compile? (Of the threads that want it one gets it.)
+bool ShaderRD::_claim_variant(Version *p_version, int p_variant) {
+	if (!variants_enabled[p_variant] || p_version->abandoned->load()) {
+		return false;
+	}
+	uint8_t waiting = Version::VARIANT_WAITING;
+	return p_version->variant_states[p_variant].compare_exchange_strong(waiting, Version::VARIANT_COMPILING);
+}
+
+void ShaderRD::_compile_claimed_variant(Version *p_version, int p_variant) {
+	CompileData data;
+	data.version = p_version;
+	data.group = variant_to_group[p_variant];
+	_compile_one_variant(p_variant, data);
+	p_version->variant_states[p_variant].store(Version::VARIANT_DONE);
+}
+
+// A variant of a group still being compiled, as soon as it is there itself. Invalid: it failed (the group's end says so).
+RID ShaderRD::_get_compiling_variant(Version *p_version, int p_variant) {
+	const int group = variant_to_group[p_variant];
+	if (!WorkerThreadPool::get_singleton()->is_group_task_completed(p_version->group_compilation_tasks[group])) {
+		if (_claim_variant(p_version, p_variant)) {
+			_compile_claimed_variant(p_version, p_variant);
+		}
+		while (p_version->variant_states[p_variant].load() != Version::VARIANT_DONE) {
+			OS::get_singleton()->delay_usec(50);
+		}
+		if (p_version->variants[p_variant].is_valid()) {
+			return p_version->variants[p_variant];
+		}
+	}
+	_compile_version_end(p_version, group);
+	return RID();
+}
+
+void ShaderRD::_add_unfinished(Version *p_version, RID p_rid) {
+	{
+		MutexLock lock(unfinished_mutex);
+		for (const Unfinished &u : unfinished) {
+			if (u.shader == this && u.version == p_rid) {
+				return;
+			}
+		}
+	}
+	for (int i = 0; i < p_version->group_compilation_tasks.size(); i++) {
+		if (p_version->group_compilation_tasks[i] != 0) {
+			MutexLock lock(unfinished_mutex);
+			unfinished.push_back({ this, p_rid });
+			return;
+		}
+	}
+}
+
+void ShaderRD::version_start_compiling(RID p_version) {
+	Version *version = version_owner.get_or_null(p_version);
+	ERR_FAIL_NULL(version);
+	MutexLock lock(*version->mutex);
+	if (version->dirty) {
+		_initialize_version(version);
+		_compile_version_groups(version);
+		_add_unfinished(version, p_version);
+	}
+}
+
+void ShaderRD::finish_compiled() {
+	MutexLock lock(unfinished_mutex);
+	for (uint32_t i = 0; i < unfinished.size();) {
+		ShaderRD *shader = unfinished[i].shader;
+		bool done = true;
+		Version *version = shader->version_owner.get_or_null(unfinished[i].version);
+		if (version && version->mutex->try_lock()) {
+			for (int g = 0; g < version->group_compilation_tasks.size(); g++) {
+				if (version->group_compilation_tasks[g] == 0) {
+					continue;
+				}
+				if (WorkerThreadPool::get_singleton()->is_group_task_completed(version->group_compilation_tasks[g])) {
+					shader->_compile_version_end(version, g);
+				} else {
+					done = false;
+				}
+			}
+			version->mutex->unlock();
+		} else if (version) {
+			done = false;
+		}
+		if (done) {
+			unfinished.remove_at_unordered(i);
+		} else {
+			i++;
+		}
+	}
+}
+
+void ShaderRD::_compile_one_variant(uint32_t variant, CompileData p_data) {
 	Vector<String> variant_stage_sources = _build_variant_stage_sources(variant, p_data);
 	Vector<RD::ShaderStageSPIRVData> variant_stages = compile_stages(variant_stage_sources, dynamic_buffers);
 	ERR_FAIL_COND(variant_stages.is_empty());
@@ -713,9 +824,10 @@ void ShaderRD::_allocate_placeholders(Version *p_version, int p_group) {
 
 // Try to compile all variants for a given group.
 // Will skip variants that are disabled.
-void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
+// Returns whether there is anything to compile (no: it came from the cache).
+bool ShaderRD::_compile_version_start(Version *p_version, int p_group, bool p_add_task) {
 	if (!group_enabled[p_group]) {
-		return;
+		return false;
 	}
 
 	p_version->dirty = false;
@@ -723,11 +835,51 @@ void ShaderRD::_compile_version_start(Version *p_version, int p_group) {
 #if ENABLE_SHADER_CACHE
 	if (shader_cache_user_dir_valid || shader_cache_res_dir_valid) {
 		if (_load_from_cache(p_version, p_group)) {
-			return;
+			return false;
 		}
 	}
 #endif
 
+	if (p_version->variant_states) {
+		for (int variant : group_to_variant_map[p_group]) {
+			p_version->variant_states[variant].store(Version::VARIANT_WAITING);
+		}
+	}
+	if (p_add_task) {
+		_compile_version_task(p_version, p_group);
+	}
+	return true;
+}
+
+// Every enabled group, what was drawn with before first.
+void ShaderRD::_compile_version_groups(Version *p_version) {
+	LocalVector<int> compile;
+	for (int i = 0; i < group_enabled.size(); i++) {
+		if (!group_enabled[i]) {
+			_allocate_placeholders(p_version, i);
+		} else if (_compile_version_start(p_version, i, false)) {
+			compile.push_back(i);
+		}
+	}
+	bool known = false;
+	for (bool used : p_version->variants_used) {
+		known = known || used;
+	}
+	const LocalVector<bool> &used = known ? p_version->variants_used : variants_used;
+	p_version->variants_first.clear();
+	for (int group : compile) {
+		for (int variant : group_to_variant_map[group]) {
+			if (used[variant]) {
+				p_version->variants_first.push_back(variant);
+			}
+		}
+	}
+	for (int group : compile) {
+		_compile_version_task(p_version, group);
+	}
+}
+
+void ShaderRD::_compile_version_task(Version *p_version, int p_group) {
 	CompileData compile_data;
 	compile_data.version = p_version;
 	compile_data.group = p_group;
@@ -743,6 +895,16 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	WorkerThreadPool::GroupID group_task = p_version->group_compilation_tasks[p_group];
 	WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
 	p_version->group_compilation_tasks.write[p_group] = 0;
+	// (one of this group's may be another group's task's just now)
+	for (int variant : group_to_variant_map[p_group]) {
+		while (p_version->variant_states[variant].load() == Version::VARIANT_COMPILING) {
+			OS::get_singleton()->delay_usec(50);
+		}
+	}
+
+	if (p_version->variants.is_empty()) {
+		return; // (another group failed, and all of it was let go)
+	}
 
 	bool all_valid = true;
 
@@ -758,6 +920,13 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 	}
 
 	if (!all_valid) {
+		// (nobody else still writing them)
+		for (int i = 0; i < p_version->group_compilation_tasks.size(); i++) {
+			if (p_version->group_compilation_tasks[i] != 0) {
+				WorkerThreadPool::get_singleton()->wait_for_group_task_completion(p_version->group_compilation_tasks[i]);
+				p_version->group_compilation_tasks.write[i] = 0;
+			}
+		}
 		// Clear versions if they exist.
 		for (int i = 0; i < variant_defines.size(); i++) {
 			if (!variants_enabled[i] || !group_enabled[variant_defines[i].group]) {
@@ -770,6 +939,7 @@ void ShaderRD::_compile_version_end(Version *p_version, int p_group) {
 
 		p_version->variants.clear();
 		p_version->variant_data.clear();
+		p_version->valid = false;
 		return;
 	}
 #if ENABLE_SHADER_CACHE
@@ -802,13 +972,7 @@ void ShaderRD::_version_set(Version *p_version, const HashMap<String, String> &p
 	p_version->dirty = true;
 	if (p_version->initialize_needed) {
 		_initialize_version(p_version);
-		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
-				_allocate_placeholders(p_version, i);
-				continue;
-			}
-			_compile_version_start(p_version, i);
-		}
+		_compile_version_groups(p_version);
 		p_version->initialize_needed = false;
 	}
 }
@@ -821,6 +985,9 @@ void ShaderRD::version_set_code(RID p_version, const HashMap<String, String> &p_
 
 	MutexLock lock(*version->mutex);
 
+	if (version->abandoned) {
+		version->abandoned->store(true); // (the code it was still compiling is gone)
+	}
 	_compile_ensure_finished(version);
 
 	version->vertex_globals = p_vertex_globals.utf8();
@@ -828,6 +995,7 @@ void ShaderRD::version_set_code(RID p_version, const HashMap<String, String> &p_
 	version->uniforms = p_uniforms.utf8();
 
 	_version_set(version, p_code, p_custom_defines);
+	_add_unfinished(version, p_version);
 }
 
 void ShaderRD::version_set_compute_code(RID p_version, const HashMap<String, String> &p_code, const String &p_uniforms, const String &p_compute_globals, const Vector<String> &p_custom_defines) {
@@ -838,12 +1006,16 @@ void ShaderRD::version_set_compute_code(RID p_version, const HashMap<String, Str
 
 	MutexLock lock(*version->mutex);
 
+	if (version->abandoned) {
+		version->abandoned->store(true); // (the code it was still compiling is gone)
+	}
 	_compile_ensure_finished(version);
 
 	version->compute_globals = p_compute_globals.utf8();
 	version->uniforms = p_uniforms.utf8();
 
 	_version_set(version, p_code, p_custom_defines);
+	_add_unfinished(version, p_version);
 }
 
 void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, String> &p_code, const String &p_uniforms, const String &p_raygen_globals, const String &p_any_hit_globals, const String &p_closest_hit_globals, const String &p_miss_globals, const String &p_intersection_globals, const Vector<String> &p_custom_defines) {
@@ -860,6 +1032,7 @@ void ShaderRD::version_set_raytracing_code(RID p_version, const HashMap<String, 
 	version->uniforms = p_uniforms.utf8();
 
 	_version_set(version, p_code, p_custom_defines);
+	_add_unfinished(version, p_version);
 }
 
 bool ShaderRD::version_is_valid(RID p_version) {
@@ -870,12 +1043,23 @@ bool ShaderRD::version_is_valid(RID p_version) {
 
 	if (version->dirty) {
 		_initialize_version(version);
-		for (int i = 0; i < group_enabled.size(); i++) {
-			if (!group_enabled[i]) {
-				_allocate_placeholders(version, i);
-				continue;
+		_compile_version_groups(version);
+		_add_unfinished(version, p_version);
+	}
+
+	// (still compiling: its first variant stands for the rest, they are the same code)
+	for (int i = 0; i < group_enabled.size(); i++) {
+		if (group_enabled[i] && version->group_compilation_tasks[i] != 0) {
+			int variant = -1;
+			for (int first : version->variants_first) {
+				variant = variant < 0 && variant_to_group[first] == (uint32_t)i ? first : variant;
 			}
-			_compile_version_start(version, i);
+			for (int any : group_to_variant_map[i]) {
+				variant = variant < 0 && variants_enabled[any] ? any : variant;
+			}
+			if (variant >= 0 && _get_compiling_variant(version, variant).is_valid()) {
+				return true;
+			}
 		}
 	}
 
@@ -898,7 +1082,14 @@ bool ShaderRD::version_free(RID p_version) {
 		}
 
 		version->mutex->lock();
+		if (version->abandoned) {
+			version->abandoned->store(true);
+		}
 		_clear_version(version);
+		if (version->variant_states) {
+			memdelete_arr(version->variant_states);
+			memdelete(version->abandoned);
+		}
 		version_owner.free(p_version);
 		version->mutex->unlock();
 		memdelete(version->mutex);
@@ -942,7 +1133,12 @@ void ShaderRD::enable_group(int p_group) {
 	for (const RID &version_rid : version_owner.get_owned_list()) {
 		Version *version = version_owner.get_or_null(version_rid);
 		version->mutex->lock();
+		if (version->dirty) { // (all its groups are compiled when it is next asked for)
+			version->mutex->unlock();
+			continue;
+		}
 		_compile_version_start(version, p_group);
+		_add_unfinished(version, version_rid);
 		version->mutex->unlock();
 	}
 }
@@ -995,6 +1191,7 @@ void ShaderRD::initialize(const Vector<String> &p_variant_defines, const String 
 
 	// When initialized this way, there is just one group and its always enabled.
 	group_to_variant_map.insert(0, LocalVector<int>{});
+	variants_used.resize_initialized(p_variant_defines.size());
 	group_enabled.push_back(true);
 
 	for (int i = 0; i < p_variant_defines.size(); i++) {
@@ -1079,6 +1276,7 @@ void ShaderRD::initialize(const Vector<VariantDefine> &p_variant_defines, const 
 	dynamic_buffers = p_dynamic_buffers;
 
 	int max_group_id = 0;
+	variants_used.resize_initialized(p_variant_defines.size());
 
 	for (int i = 0; i < p_variant_defines.size(); i++) {
 		// Fill variant array.
@@ -1231,6 +1429,16 @@ bool ShaderRD::shader_cache_save_compressed_zstd = true;
 bool ShaderRD::shader_cache_save_debug = true;
 
 ShaderRD::~ShaderRD() {
+	{
+		MutexLock lock(unfinished_mutex);
+		for (uint32_t i = 0; i < unfinished.size();) {
+			if (unfinished[i].shader == this) {
+				unfinished.remove_at_unordered(i);
+			} else {
+				i++;
+			}
+		}
+	}
 	LocalVector<RID> remaining = version_owner.get_owned_list();
 	if (remaining.size()) {
 		ERR_PRINT(itos(remaining.size()) + " shaders of type " + name + " were never freed");

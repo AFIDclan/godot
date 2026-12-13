@@ -40,6 +40,25 @@ do, in any scene, with nothing added per scene. The user watches the agents work
   come back as pictures. The editor caches the last list seen (`.godot/agent_bridge_commands.json`) and offers each as
   an MCP tool `cmd_<name>`, so they show in `tools/list` from the next session on.
 
+## The live world
+
+With the project setting `agent_bridge/live_world` the project's own world runs **inside the editor**: an addon builds it
+under a viewport with a 3D world of its own and calls `live_attach(viewport, scene)` (`live_detach` when it goes). It is
+then one more instance, the one game tools go to for a caller with no game of its own.
+
+- Scripts run as in a game (`core/object/script_language`, GDScript, PackedScene: placeholders only for the scenes
+  opened for editing), autoloads too; `set_user_args` gives the world its switches.
+- The addon takes the tool `world` (op start / stop / restart / state / seat) and, with `set_live_gate(callable)`, says
+  when each agent's call may run (one camera is in the world at a time): calls wait in `live_request`, asked again
+  every frame. `is_live_busy()`, `release_camera()`.
+- `watch_files()` / `take_changed_files()`: the files written under the project, told by the system
+  (`file_watch.*`, Windows; "*": it lost count, compare everything). `live_objects(class)`: every live object of a
+  class, such as shaders made at run time.
+- Textures keep their import settings: the editor's "used in 3D" detection is off in such a project.
+- Shader edits compile quickly (`servers/rendering/renderer_rd`): a version's variants are compiled as they are needed,
+  those used before first (`ShaderRD`); in an editor the draw waits for the specialized pipeline, not the ubershader,
+  and the pipelines last drawn with start again together (`PipelineHashMapRD::note_drawn`).
+
 ## Tools
 
 | tool | what |
@@ -64,6 +83,7 @@ do, in any scene, with nothing added per scene. The user watches the agents work
 | `game_record` | a clip (frames + mp4 with ffmpeg) and a contact sheet |
 | `game_log` | the game's output and errors since a cursor |
 | `game_command`, `cmd_<name>` | the project's own commands |
+| `world` | the live world: op start / stop / restart / state / seat |
 
 Values (`node set`, `game_node set`): JSON numbers / bools / strings, `[x, y, z]` lists for vectors and colours, Godot
 text (`Vector3(1, 2, 3)`, `Color(0.2, 0.6, 1)`), `'x,y,z'`, `res://` paths for resources, each converted to the type

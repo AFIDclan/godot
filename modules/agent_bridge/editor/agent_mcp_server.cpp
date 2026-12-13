@@ -111,6 +111,7 @@ void AgentMCPServer::_start() {
 		}
 		return;
 	}
+	AgentBridge::get_singleton()->set_live_sink(callable_mp(this, &AgentMCPServer::_on_live_message));
 	server.instantiate();
 	Error err = server->listen(port, IPAddress("127.0.0.1"));
 	url = vformat("http://127.0.0.1:%d/mcp", port);
@@ -171,9 +172,14 @@ void AgentMCPServer::_notification(int p_what) {
 			}
 			if (busy) {
 				OS::get_singleton()->set_low_processor_usage_mode_sleep_usec(1000);
+				if (AgentBridge::get_singleton()->is_live()) {
+					// (the live world: every frame run is drawn, so waiting for frames and taking pictures works as in a game)
+					OS::get_singleton()->set_low_processor_usage_mode(false);
+				}
 				sleep_tweaked = true;
 			} else if (sleep_tweaked) {
 				sleep_tweaked = false;
+				OS::get_singleton()->set_low_processor_usage_mode(!bool(EDITOR_GET("interface/editor/display/update_continuously")));
 				bool focused = DisplayServer::get_singleton()->window_is_focused();
 				OS::get_singleton()->set_low_processor_usage_mode_sleep_usec(int(EDITOR_GET(focused ? "interface/editor/timers/low_processor_mode_sleep_usec" : "interface/editor/timers/unfocused_low_processor_mode_sleep_usec")));
 			}
@@ -410,6 +416,12 @@ AgentMCPServer::Session &AgentMCPServer::_session(const String &p_id, const Stri
 	return s;
 }
 
+// The session's own, or an earlier one's of the same named agent (it connected again: a shell's every call does).
+bool AgentMCPServer::_owns(const String &p_session, const Instance &p_instance) const {
+	const Session *s = sessions.getptr(p_session);
+	return p_instance.owner == p_session || (s && !s->agent.is_empty() && s->agent == p_instance.agent);
+}
+
 String AgentMCPServer::_agent_name(const String &p_session) const {
 	const Session *s = sessions.getptr(p_session);
 	if (!s) {
@@ -615,17 +627,19 @@ void AgentMCPServer::_build_tools() {
 			Array{ P("since", "integer", "Cursor (0: the latest lines)."), P("max", "integer", "Lines (default 100)."), P("errors_only", "boolean", "Only errors / warnings.") });
 	_add_tool("editor_script", KIND_EDITOR, "", "Run GDScript in the editor (the body of a function; `return` a value; `await` works). In scope: editor (EditorInterface), scene (the edited root), undo (EditorUndoRedoManager), fs (EditorFileSystem).",
 			Array{ R("code", "string", "GDScript statements, tab- or space-indented consistently.") });
+	_add_tool("world", KIND_EDITOR, "", "The live world: the game's own world running inside the editor, shared by every agent and the user, for looking, placing, lighting, shaders and models with no game started. op start: build it (about 10 s; `switches` the game's, e.g. 'day'); stop; restart; restart also takes in a rebuilt world engine (its DLL); state: what's loaded, who has a seat where; seat: your camera put somewhere (`cam`). Everyone has a camera of their own in it, kept between calls; calls from several agents take turns. Once it's up, game_* and cmd_* tools act on it unless you have a game of your own running (or pass instance).",
+			Array{ R("op", "string", "start | stop | restart | state | seat"), P("scene", "string", "start: 'world' (default) or a res:// scene."), P("switches", "string", "start: the game's switches."), P("cam", "string|array", "x,y,z,yaw,pitch"), P("args", "object", "Anything else the op takes.") });
 	_add_tool("fs", KIND_EDITOR, "", "The project's files. op scan: rescan (new / changed files imported), waits until done; reimport: these `paths` now.",
 			Array{ R("op", "string", "scan | reimport"), P("paths", "array", "reimport: res:// paths.") });
 	// --- play
 	_add_tool("play", KIND_PLAY, "", "Start a game instance: the editor's own binary, windowed, the debugger attached (the game_* tools then reach it). Waits for the game's first frame. Game switches (the project's own, after `--`) go in `switches`. Audio off unless `audio`.",
 			Array{ P("scene", "string", "'main' (default), 'current' (the edited scene) or a res:// scene."), P("switches", "string|array", "The game's switches, e.g. 'nonpc cb_nosmoke quality=2'."), P("flags", "string|array", "Godot flags, e.g. '--resolution 1600x900'."), P("full", "boolean", "The main scene's full start, as a player gets it: without the project's agent switches (setting agent_bridge/main_switches, a quick boot)."), P("audio", "boolean", "Keep sound (default off: --audio-driver Dummy)."), P("max_seconds", "integer", "Time cap: killed after this (default 1800)."), P("kill_on_script_error", "boolean", "Kill it on a SCRIPT ERROR / Parse Error in a project script (default false: errors come back in results and the dock)."), P("wait", "boolean", "Wait for the game's first frame (default true)."), P("wait_seconds", "integer", "How long (default 300).") });
 	_add_tool("stop", KIND_PLAY, "", "Stop game instances (default: yours).", Array{ P("instance", "integer", "This one."), P("all", "boolean", "Every running instance.") });
-	_add_tool("instances", KIND_PLAY, "", "The game instances: id, agent, scene, pid, state, switches, errors.", Array());
+	_add_tool("instances", KIND_PLAY, "", "The game instances: id, agent, scene, pid, state, switches, errors.", Array{ P("all", "boolean", "Every one that has ended too (default: the last 3).") });
 	// --- game
 	_add_tool("game_screenshot", KIND_GAME, "screenshot", "A picture of the running game: its window (what the player sees), or through a given `camera`, or one object `isolate`d (everything else and the screen layers hidden, framed from yaw / pitch).",
 			Array{ P("camera", "string", "A Camera3D's node path to look through."), P("isolate", "string", "A node path: only it drawn, framed."), P("yaw", "number", "isolate: view direction (default 35)."), P("pitch", "number", "isolate: default -20."), P("fov", "number", "isolate: default 40."),
-					P("width", "integer", "Scaled down to this width (default 1280; 0 full size)."), P("frames", "integer", "Frames to let run first (default 1)."), P("save", "string", "Also save at full size (res://.scratch/<name>.png or an absolute path)."), P("format", "string", "png (default) or jpg.") });
+					P("width", "integer", "Scaled down to this width (default 1280; 0 full size)."), P("frames", "integer", "Frames to let run first (default 1)."), P("save", "string", "Also save at full size (res://.scratch/<name>.png or an absolute path)."), P("format", "string", "jpg (default) or png (exact pixels; slower).") });
 	_add_tool("game_eval", KIND_GAME, "eval", "Evaluate in the running game: `expr` an Expression (root, scene, tree, camera, the engine's singletons and autoloads by name; scene is its base), or `code` GDScript statements (a function body: `return` a value, `await` works; root, scene, tree, camera in scope). Returned Images come back as pictures.",
 			Array{ P("expr", "string", "An expression."), P("code", "string", "GDScript statements.") });
 	_add_tool("game_node", KIND_GAME, "node", "Query and change nodes in the running game, live (not saved). Paths from the current scene, or /root/... (autoloads by name). "
@@ -1192,6 +1206,24 @@ bool AgentMCPServer::_editor_tool(Job &p_job, String &r_error) {
 		}
 		d["cursor"] = (int64_t)AgentBridge::get_singleton()->get_log_cursor();
 		_finish_text(id, text + vformat("(cursor %d)", int64_t(d["cursor"])));
+	} else if (t == "world") {
+		Callable h = AgentBridge::get_singleton()->get_live_handler();
+		if (!h.is_valid()) {
+			r_error = "no live world in this project (the addon that builds it isn't enabled, or agent_bridge/live_world is off)";
+			return true;
+		}
+		Dictionary wa = a.duplicate();
+		wa["_agent"] = _agent_name(p_job.session);
+		Variant ret = h.call(wa);
+		Object *o = ret.get_validated_object();
+		if (o && o->get_class_name() == StringName("GDScriptFunctionState")) {
+			p_job.wait = "script";
+			p_job.deadline = _now() + uint64_t(double(a.get("timeout", 300.0)) * 1000.0);
+			p_job.keep = Vector<Variant>{ ret };
+			o->connect("completed", callable_mp(this, &AgentMCPServer::_script_done).bind(id), Object::CONNECT_ONE_SHOT);
+			return true;
+		}
+		_finish_json(id, AgentBridge::to_json(ret));
 	} else if (t == "editor_script") {
 		Object *so = ClassDB::instantiate("GDScript");
 		Ref<Script> script = Object::cast_to<Script>(so);
@@ -1315,6 +1347,11 @@ AgentMCPServer::Instance *AgentMCPServer::_instance_by_dbg(int p_dbg) {
 AgentMCPServer::Instance *AgentMCPServer::_pick_instance(const Job &p_job, String &r_error) {
 	if (p_job.args.has("instance")) {
 		Instance *i = _instance(p_job.args["instance"]);
+		if (String(p_job.args["instance"]) == "live") {
+			for (Instance &k : instances) {
+				i = k.live && k.alive ? &k : i;
+			}
+		}
 		if (!i) {
 			r_error = "no instance " + String(p_job.args["instance"]) + " (instances)";
 		} else if (!i->alive || i->dbg < 0) {
@@ -1325,7 +1362,13 @@ AgentMCPServer::Instance *AgentMCPServer::_pick_instance(const Job &p_job, Strin
 	}
 	Instance *best = nullptr;
 	for (Instance &i : instances) {
-		if (i.alive && i.dbg >= 0 && i.owner == p_job.session) {
+		if (i.alive && i.dbg >= 0 && _owns(p_job.session, i)) {
+			best = &i;
+		}
+	}
+	// (none of its own: the live world if it's up, else whatever game runs)
+	for (Instance &i : instances) {
+		if (!best && i.alive && i.live) {
 			best = &i;
 		}
 	}
@@ -1337,7 +1380,7 @@ AgentMCPServer::Instance *AgentMCPServer::_pick_instance(const Job &p_job, Strin
 		}
 	}
 	if (!best) {
-		r_error = "no game is running (play starts one; instances lists them)";
+		r_error = "nothing is running: `world` op start builds the live world in the editor (looking, placing, trying), play starts a game (playing, measuring)";
 	}
 	return best;
 }
@@ -1351,6 +1394,7 @@ Array AgentMCPServer::_instances_json() const {
 		d["agent"] = i.agent;
 		d["scene"] = i.scene;
 		d["args"] = i.args_text;
+		d["live"] = i.live;
 		d["state"] = i.alive ? (i.dbg >= 0 ? String("running") : String("starting")) : "ended: " + i.end_reason;
 		d["seconds"] = int((_now() - i.started) / 1000);
 		d["script_errors"] = i.script_errors;
@@ -1405,6 +1449,9 @@ void AgentMCPServer::_instances_tick() {
 		if (!i.alive) {
 			continue;
 		}
+		if (i.live) {
+			continue;
+		}
 		if (i.pid > 0 && !OS::get_singleton()->is_process_running(i.pid)) {
 			int code = OS::get_singleton()->get_process_exit_code(i.pid);
 			_end_instance(i, code == 0 ? String("exited") : vformat("exited with code %d (a crash?)", code), false);
@@ -1431,7 +1478,16 @@ bool AgentMCPServer::_play_tool(Job &p_job, String &r_error) {
 	const Dictionary &a = p_job.args;
 	const int id = p_job.id;
 	if (t == "instances") {
-		_finish_json(id, _instances_json());
+		Array all = _instances_json();
+		Array shown;
+		int ended = 0;
+		for (int k = all.size() - 1; k >= 0; k--) { // (what runs, and the last few that ended)
+			Dictionary d = all[k];
+			if (bool(a.get("all", false)) || d["state"] == Variant("running") || d["state"] == Variant("starting") || ended++ < 3) {
+				shown.push_front(d);
+			}
+		}
+		_finish_json(id, shown);
 		return true;
 	}
 	if (t == "stop") {
@@ -1441,7 +1497,7 @@ bool AgentMCPServer::_play_tool(Job &p_job, String &r_error) {
 			if (!i.alive) {
 				continue;
 			}
-			bool pick = bool(a.get("all", false)) || (a.has("instance") ? int(a["instance"]) == i.id : i.owner == p_job.session);
+			bool pick = bool(a.get("all", false)) || (a.has("instance") ? int(a["instance"]) == i.id : !i.live && _owns(p_job.session, i));
 			if (pick) {
 				_end_instance(i, "stopped by " + _agent_name(p_job.session), true);
 				n++;
@@ -1566,8 +1622,8 @@ bool AgentMCPServer::_play_tool(Job &p_job, String &r_error) {
 // Game tools
 
 bool AgentMCPServer::_game_send(Job &p_job, Instance &p_inst, const String &p_op, const Dictionary &p_args, String &r_error) {
-	ScriptEditorDebugger *d = EditorDebuggerNode::get_singleton()->get_debugger(p_inst.dbg);
-	if (!d || !d->is_session_active()) {
+	ScriptEditorDebugger *d = p_inst.live ? nullptr : EditorDebuggerNode::get_singleton()->get_debugger(p_inst.dbg);
+	if (!p_inst.live && (!d || !d->is_session_active())) {
 		r_error = vformat("instance %d's debugger session is gone", p_inst.id);
 		return false;
 	}
@@ -1585,6 +1641,19 @@ bool AgentMCPServer::_game_send(Job &p_job, Instance &p_inst, const String &p_op
 		timeout = MAX(timeout, 600.0);
 	}
 	p_job.deadline = _now() + uint64_t(timeout * 1000.0);
+	if (p_inst.live) {
+		// (which agent is asking: the live world is shared, each has its own seat in it)
+		Dictionary la = p_args.duplicate();
+		la["_agent"] = _agent_name(p_job.session);
+		if (la.has("args")) {
+			Dictionary ca = Dictionary(la["args"]).duplicate();
+			ca["_agent"] = la["_agent"];
+			la["args"] = ca;
+		}
+		// (answered from here: deferred, so the job is settled before a reply can arrive)
+		callable_mp(AgentBridge::get_singleton(), &AgentBridge::live_request).call_deferred(req, p_op, la);
+		return true;
+	}
 	Array msg;
 	msg.push_back(req);
 	msg.push_back(p_op);
@@ -1608,7 +1677,11 @@ bool AgentMCPServer::_game_tool(Job &p_job, const ToolDef &p_def, String &r_erro
 		_game_send(p_job, *inst, "command", c, r_error);
 		return true;
 	}
-	ScriptEditorDebugger *d = EditorDebuggerNode::get_singleton()->get_debugger(inst->dbg);
+	if (inst->live && (p_def.op == "pause" || p_def.op == "step")) {
+		r_error = "the live world isn't paused by this: cmd_pause / cmd_time";
+		return true;
+	}
+	ScriptEditorDebugger *d = inst->live ? nullptr : EditorDebuggerNode::get_singleton()->get_debugger(inst->dbg);
 	if (p_def.op == "pause") {
 		bool on = a.get("on", true);
 		Array m;
@@ -1642,6 +1715,13 @@ bool AgentMCPServer::_game_tool(Job &p_job, const ToolDef &p_def, String &r_erro
 	return true;
 }
 
+// The live world's messages (AgentBridge::_send in this process): as a game's, with a session number of its own.
+static constexpr int LIVE_SESSION = 1000;
+
+void AgentMCPServer::_on_live_message(const String &p_message, const Array &p_data) {
+	on_debugger_message(p_message, p_data, LIVE_SESSION);
+}
+
 void AgentMCPServer::on_debugger_message(const String &p_message, const Array &p_data, int p_session) {
 	if (p_message == "agent:reply") {
 		if (p_data.size() < 2) {
@@ -1667,7 +1747,8 @@ void AgentMCPServer::on_debugger_message(const String &p_message, const Array &p
 			Instance ni;
 			ni.id = next_instance++;
 			ni.pid = pid;
-			ni.agent = "(the editor's Play)";
+			ni.live = p_session == LIVE_SESSION;
+			ni.agent = ni.live ? "(the live world)" : "(the editor's Play)";
 			ni.started = _now();
 			ni.scene = info.get("scene", "");
 			ni.args_text = String(" ").join(Variant(info.get("switches", PackedStringArray())));
@@ -1703,6 +1784,10 @@ void AgentMCPServer::on_debugger_message(const String &p_message, const Array &p
 			_finish_json(j, AgentBridge::to_json(d));
 		}
 		_update_dock();
+	} else if (p_message == "agent:bye") {
+		if (Instance *inst = _instance_by_dbg(p_session)) {
+			_end_instance(*inst, "stopped", false);
+		}
 	} else if (p_message == "agent:commands") {
 		Instance *inst = _instance_by_dbg(p_session);
 		Array cmds = p_data.size() > 0 ? Array(p_data[0]) : Array();

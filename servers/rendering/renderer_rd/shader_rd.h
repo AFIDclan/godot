@@ -37,6 +37,8 @@
 #include "servers/rendering/rendering_device.h"
 #include "servers/rendering/rendering_server_types.h"
 
+#include <atomic>
+
 class StringBuilder;
 
 class ShaderRD {
@@ -86,6 +88,18 @@ private:
 		Vector<Vector<uint8_t>> variant_data;
 		Vector<RID> variants;
 
+		// Each variant is there as soon as it is compiled itself, not when its whole group is: those drawn with before
+		// go first, whichever thread wants one takes it if none has, the rest follow behind.
+		enum VariantState : uint8_t {
+			VARIANT_WAITING,
+			VARIANT_COMPILING,
+			VARIANT_DONE,
+		};
+		std::atomic<uint8_t> *variant_states = nullptr; // (one per variant, made at the first compile)
+		LocalVector<int> variants_first; // (this compile's: written before its tasks start)
+		LocalVector<bool> variants_used;
+		std::atomic<bool> *abandoned = nullptr; // (its code replaced meanwhile: what hasn't begun is skipped)
+
 		bool valid;
 		bool dirty;
 		bool initialize_needed;
@@ -100,9 +114,25 @@ private:
 	// Vector will have the size of SHADER_STAGE_MAX and unused stages will have empty strings.
 	void _compile_variant(uint32_t p_variant, CompileData p_data);
 
+	void _compile_one_variant(uint32_t p_variant, CompileData p_data);
+	bool _claim_variant(Version *p_version, int p_variant);
+	void _compile_claimed_variant(Version *p_version, int p_variant);
+	RID _get_compiling_variant(Version *p_version, int p_variant);
+	void _compile_version_groups(Version *p_version);
+	LocalVector<bool> variants_used; // (by any version: a new one's guess)
+
+	struct Unfinished {
+		ShaderRD *shader;
+		RID version;
+	};
+	static inline Mutex unfinished_mutex;
+	static inline LocalVector<Unfinished> unfinished;
+	void _add_unfinished(Version *p_version, RID p_rid);
+
 	void _initialize_version(Version *p_version);
 	void _clear_version(Version *p_version);
-	void _compile_version_start(Version *p_version, int p_group);
+	bool _compile_version_start(Version *p_version, int p_group, bool p_add_task = true);
+	void _compile_version_task(Version *p_version, int p_group);
 	void _compile_version_end(Version *p_version, int p_group);
 	void _compile_ensure_finished(Version *p_version);
 	void _allocate_placeholders(Version *p_version, int p_group);
@@ -206,18 +236,20 @@ public:
 
 		if (version->dirty) {
 			_initialize_version(version);
-			for (int i = 0; i < group_enabled.size(); i++) {
-				if (!group_enabled[i]) {
-					_allocate_placeholders(version, i);
-					continue;
-				}
-				_compile_version_start(version, i);
-			}
+			_compile_version_groups(version);
+			_add_unfinished(version, p_version);
 		}
 
+		if (!version->variants_used.is_empty() && !version->variants_used[p_variant]) {
+			version->variants_used[p_variant] = true;
+			variants_used[p_variant] = true;
+		}
 		uint32_t group = variant_to_group[p_variant];
 		if (version->group_compilation_tasks[group] != 0) {
-			_compile_version_end(version, group);
+			RID shader = _get_compiling_variant(version, p_variant);
+			if (shader.is_valid()) {
+				return shader;
+			}
 		}
 
 		if (!version->valid) {
@@ -227,7 +259,14 @@ public:
 		return version->variants[p_variant];
 	}
 
+	// Start compiling changed code now, not at its first use: that may come from a worker, and what the old code made is
+	// freed here, which only the render thread may do.
+	void version_start_compiling(RID p_version);
+
 	bool version_is_valid(RID p_version);
+
+	// The versions whose last variants are compiled by now wound up (their cache written). Once a frame.
+	static void finish_compiled();
 
 	bool version_free(RID p_version);
 

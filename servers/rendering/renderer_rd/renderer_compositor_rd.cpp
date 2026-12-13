@@ -122,6 +122,7 @@ void RendererCompositorRD::blit_render_targets_to_screen(DisplayServerEnums::Win
 
 void RendererCompositorRD::begin_frame(double frame_step) {
 	frame++;
+	ShaderRD::finish_compiled();
 	delta = frame_step;
 	time += frame_step;
 

@@ -55,6 +55,7 @@ class ScriptServer {
 	static thread_local bool thread_entered;
 
 	static bool scripting_enabled;
+	static thread_local int edit_instancing;
 	static bool reload_scripts_on_save;
 
 	struct GlobalScriptClass {
@@ -71,6 +72,17 @@ class ScriptServer {
 
 public:
 	static void set_scripting_enabled(bool p_enabled);
+	// tbd fork: the live world in the editor (project setting agent_bridge/live_world): every script runs there as in
+	// a game, except on the nodes of a scene being instantiated for editing (placeholders, as in a stock editor).
+	struct EditInstancing {
+		bool on = false;
+		EditInstancing(bool p_on) :
+				on(p_on) {
+			edit_instancing += on ? 1 : 0;
+		}
+		~EditInstancing() { edit_instancing -= on ? 1 : 0; }
+	};
+	static bool is_edit_instancing() { return edit_instancing > 0; }
 	static bool is_scripting_enabled();
 	_FORCE_INLINE_ static int get_language_count() { return _language_count; }
 	static ScriptLanguage *get_language(int p_idx);

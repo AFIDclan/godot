@@ -40,8 +40,17 @@
 #include "editor/themes/editor_theme_manager.h"
 #include "scene/resources/compressed_texture.h"
 
+// tbd fork: with the live world the game itself runs in the editor, and everything it draws would be "detected": textures
+// keep the import settings they were given.
+static bool _keep_settings() {
+	return bool(GLOBAL_GET("agent_bridge/live_world"));
+}
+
 void ResourceImporterTexture::_texture_reimport_roughness(const Ref<CompressedTexture2D> &p_tex, const String &p_normal_path, RSE::TextureDetectRoughnessChannel p_channel) {
 	ERR_FAIL_COND(p_tex.is_null());
+	if (_keep_settings()) {
+		return;
+	}
 
 	MutexLock lock(singleton->mutex);
 	StringName path = p_tex->get_path();
@@ -57,6 +66,9 @@ void ResourceImporterTexture::_texture_reimport_roughness(const Ref<CompressedTe
 
 void ResourceImporterTexture::_texture_reimport_3d(const Ref<CompressedTexture2D> &p_tex) {
 	ERR_FAIL_COND(p_tex.is_null());
+	if (_keep_settings()) {
+		return;
+	}
 
 	MutexLock lock(singleton->mutex);
 	StringName path = p_tex->get_path();
@@ -70,6 +82,9 @@ void ResourceImporterTexture::_texture_reimport_3d(const Ref<CompressedTexture2D
 
 void ResourceImporterTexture::_texture_reimport_normal(const Ref<CompressedTexture2D> &p_tex) {
 	ERR_FAIL_COND(p_tex.is_null());
+	if (_keep_settings()) {
+		return;
+	}
 
 	MutexLock lock(singleton->mutex);
 	StringName path = p_tex->get_path();

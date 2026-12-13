@@ -107,6 +107,7 @@ private:
 		uint64_t max_ms = 0;
 		int dbg = -1; // debugger session index once the game said hello
 		bool alive = true;
+		bool live = false; // (the live world: in this process, no debugger)
 		bool spawned = false; // (started by this server: it may kill it)
 		bool kill_on_error = false;
 		int script_errors = 0;
@@ -120,6 +121,7 @@ private:
 	Array cached_commands;
 	uint64_t last_instance_poll = 0;
 	bool sleep_tweaked = false;
+	void _on_live_message(const String &p_message, const Array &p_data);
 
 	Vector<ToolDef> tools;
 	AgentDock *dock = nullptr;
@@ -138,6 +140,7 @@ private:
 
 	Session &_session(const String &p_id, const String &p_client = String());
 	String _agent_name(const String &p_session) const;
+	bool _owns(const String &p_session, const Instance &p_instance) const;
 
 	void _build_tools();
 	void _add_tool(const String &p_name, Kind p_kind, const String &p_op, const String &p_description, const Array &p_params);

@@ -57,6 +57,16 @@ private:
 	HashMap<uint32_t, WorkerThreadPool::TaskID> compilation_tasks;
 	Mutex local_mutex;
 
+	// What was drawn with lately, for an editor: when the shader changes, the same pipelines are compiled again at once
+	// and together, instead of one by one as the draw loop comes to them.
+	struct Drawn {
+		Key key;
+		uint64_t frame = 0;
+	};
+	HashMap<uint32_t, Drawn> drawn;
+	uint64_t drawn_frame = 0;
+	Mutex drawn_mutex;
+
 	bool _add_new_pipelines_to_map() {
 		thread_local Vector<uint32_t> hashes_added;
 		hashes_added.clear();
@@ -176,7 +186,7 @@ public:
 	}
 
 	// Retrieve a pipeline. It'll return an empty pipeline if it's not available yet, but it'll be guaranteed to succeed if 'wait for compilation' is true and stall as necessary. Source is just an optional number to aid debugging.
-	RID get_pipeline(const Key &p_key, uint32_t p_key_hash, bool p_wait_for_compilation, RSE::PipelineSource p_source) {
+	RID get_pipeline(const Key &p_key, uint32_t p_key_hash, bool p_wait_for_compilation, RSE::PipelineSource p_source, bool p_high_priority = false) {
 		RBMap<uint32_t, RID>::Element *e = hash_map.find(p_key_hash);
 
 		if (e == nullptr) {
@@ -188,7 +198,7 @@ public:
 
 		if (e == nullptr) {
 			// Request compilation. The method will ignore the request if it's already being compiled.
-			compile_pipeline(p_key, p_key_hash, p_source, p_wait_for_compilation);
+			compile_pipeline(p_key, p_key_hash, p_source, p_wait_for_compilation || p_high_priority);
 
 			if (p_wait_for_compilation) {
 				wait_for_pipeline(p_key_hash);
@@ -221,6 +231,35 @@ public:
 
 		hash_map.clear();
 		compilation_set.clear();
+	}
+
+	void note_drawn(const Key &p_key, uint32_t p_key_hash, uint64_t p_frame) {
+		MutexLock lock(drawn_mutex);
+		drawn_frame = MAX(drawn_frame, p_frame);
+		Drawn &d = drawn[p_key_hash];
+		d.key = p_key;
+		d.frame = p_frame;
+	}
+
+	bool has_drawn() {
+		MutexLock lock(drawn_mutex);
+		return !drawn.is_empty();
+	}
+
+	void compile_drawn_pipelines(RSE::PipelineSource p_source) {
+		LocalVector<Drawn> again;
+		{
+			MutexLock lock(drawn_mutex);
+			for (const KeyValue<uint32_t, Drawn> &E : drawn) {
+				if (E.value.frame + 2 >= drawn_frame) {
+					again.push_back(E.value);
+				}
+			}
+			drawn.clear();
+		}
+		for (const Drawn &d : again) {
+			compile_pipeline(d.key, d.key.hash(), p_source, true);
+		}
 	}
 
 	// Set the external pipeline compilations array to increase the counters on every time a pipeline is compiled.

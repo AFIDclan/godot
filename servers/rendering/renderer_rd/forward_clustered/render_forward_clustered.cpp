@@ -30,6 +30,7 @@
 
 #include "render_forward_clustered.h"
 
+#include "core/config/engine.h"
 #include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/environment/fog.h"
 #include "servers/rendering/renderer_rd/framebuffer_cache_rd.h"
@@ -41,6 +42,7 @@
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_device.h"
+#include "servers/rendering/rendering_server_globals.h"
 #include "servers/rendering/rendering_server_default.h"
 #include "servers/rendering/storage/ltc_lut.gen.h"
 
@@ -497,6 +499,10 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 		RID pipeline_rd;
 		const uint32_t ubershader_iterations = 2;
 		bool pipeline_valid = false;
+		// In the editor a shader is edited and looked at: when neither pipeline is ready (the shader just changed), wait for
+		// the specialized one, which the driver compiles in about half the time of the ubershader.
+		const bool prefer_specialized = Engine::get_singleton()->is_editor_hint();
+		bool wait_for_specialized = false;
 		while (pipeline_key.ubershader < ubershader_iterations) {
 			// Skeleton and blend shape.
 			RD::VertexFormatID vertex_format = -1;
@@ -522,13 +528,21 @@ void RenderForwardClustered::_render_list_template(RenderingDevice::DrawListID p
 
 			if (shader != prev_shader || pipeline_hash != prev_pipeline_hash) {
 				RSE::PipelineSource pipeline_source = pipeline_key.ubershader ? RSE::PIPELINE_SOURCE_DRAW : RSE::PIPELINE_SOURCE_SPECIALIZATION;
-				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, pipeline_key.ubershader, pipeline_source);
+				const bool wait_for_pipeline = pipeline_key.ubershader ? (!prefer_specialized || wait_for_specialized) : wait_for_specialized;
+				pipeline_rd = shader->pipeline_hash_map.get_pipeline(pipeline_key, pipeline_hash, wait_for_pipeline, pipeline_source, prefer_specialized);
+
+				if (prefer_specialized && !pipeline_key.ubershader) {
+					shader->pipeline_hash_map.note_drawn(pipeline_key, pipeline_hash, RSG::rasterizer->get_frame_number());
+				}
 
 				if (pipeline_rd.is_valid()) {
 					pipeline_valid = true;
 					prev_shader = shader;
 					prev_pipeline_hash = pipeline_hash;
 					break;
+				} else if (pipeline_key.ubershader && !wait_for_pipeline) {
+					wait_for_specialized = true;
+					pipeline_key.ubershader = 0;
 				} else {
 					pipeline_key.ubershader++;
 				}

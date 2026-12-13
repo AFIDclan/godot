@@ -13,6 +13,8 @@
 // module loads in those runs (project setting agent_bridge/commands_script, default res://dev/agent_commands.gd).
 // Outside the editor (an exported game, a plain run) nothing of this runs: the singleton is only a registry.
 
+#include "file_watch.h"
+
 #include "core/error/error_macros.h"
 #include "core/input/input_event.h"
 #include "core/io/image.h"
@@ -24,6 +26,7 @@
 #include "core/variant/typed_array.h"
 
 class Node;
+class Viewport;
 
 class AgentBridge : public Object {
 	GDCLASS(AgentBridge, Object);
@@ -109,6 +112,31 @@ private:
 	Vector<ObjectID> hidden_layers;
 	bool started = false;
 
+	// The live world (the editor only): the game's world running inside the editor process under a viewport of its own
+	// (the project's addon builds it: live_attach). The same ops then act on it, answered through live_sink (the MCP
+	// server's) rather than a debugger connection.
+	FileWatch file_watch;
+	bool live = false;
+	ObjectID live_viewport;
+	ObjectID live_scene;
+	ObjectID live_commands;
+	Callable live_sink; // (message, data)
+	Callable live_handler; // the addon's: the `world` tool's calls (op, args)
+	// Whose turn it is (the addon's: (agent, op, args) -> may it run now). The live world has one camera in the world at
+	// a time; a call waits here until its caller's is in.
+	Callable live_gate;
+	struct Waiting {
+		int req = 0;
+		String op;
+		Dictionary args;
+	};
+	LocalVector<Waiting> live_queue;
+	bool _live_turn(const String &p_op, const Dictionary &p_args) const;
+	Viewport *_root() const;
+	Node *_scene() const;
+	void _send(const String &p_message, const Array &p_data);
+	Node *_add_commands(Node *p_parent);
+
 	static Error _capture(void *p_user, const String &p_msg, const Array &p_args, bool &r_captured);
 	void _handle(int p_req, const String &p_op, const Dictionary &p_args);
 	void _reply(int p_req, const Dictionary &p_result, uint64_t p_log_from);
@@ -151,6 +179,28 @@ public:
 	bool has_command(const String &p_name) const;
 	Array get_commands() const;
 	bool is_attached() const { return attached; }
+
+	// The live world in the editor (README "The live world"). live_attach: ops go to what runs under this viewport, its
+	// scene `p_scene`; live_detach: none. The handler answers the `world` tool (start, stop, state, seats...).
+	void live_attach(Node *p_viewport, Node *p_scene);
+	void live_detach();
+	bool is_live() const { return live; }
+	Node *get_live_scene() const;
+	Node *current_scene() const { return _scene(); } // the live scene, else the tree's
+	void set_live_handler(const Callable &p_handler) { live_handler = p_handler; }
+	Callable get_live_handler() const { return live_handler; }
+	void set_live_sink(const Callable &p_sink) { live_sink = p_sink; }
+	void live_request(int p_req, const String &p_op, const Dictionary &p_args);
+	void set_live_gate(const Callable &p_gate) { live_gate = p_gate; }
+	// A call still at work over frames (a wait, a recording): the turn isn't given away.
+	// The project's files as they are written (res:// paths; "*": can't tell, look for yourself). For a hot reload.
+	bool watch_files();
+	PackedStringArray take_changed_files();
+	Array live_objects(const String &p_class);
+	void release_camera() { _camera_release(); } // (game_camera's override let go: another takes the turn)
+	bool is_live_busy() const { return live && !tasks.is_empty(); }
+	// What OS.get_cmdline_user_args() answers from now on: the switches of the world about to be built.
+	void set_user_args(const PackedStringArray &p_args);
 
 	// The log ring (both sides use it: the editor for its own output).
 	uint64_t get_log_cursor() const;

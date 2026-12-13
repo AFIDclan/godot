@@ -245,6 +245,11 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	}
 
 	uses_blend_alpha = blend_mode_uses_blend_alpha(BlendMode(blend_mode));
+
+	if (pipeline_hash_map.has_drawn()) { // (Only an editor notes them.)
+		SceneShaderForwardClustered::singleton->shader.version_start_compiling(version);
+		pipeline_hash_map.compile_drawn_pipelines(RSE::PIPELINE_SOURCE_SPECIALIZATION);
+	}
 }
 
 bool SceneShaderForwardClustered::ShaderData::is_animated() const {

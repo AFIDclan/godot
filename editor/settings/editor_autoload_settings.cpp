@@ -376,7 +376,7 @@ void EditorAutoloadSettings::init_autoloads() {
 
 		if (info.node) {
 			Ref<Script> scr = info.node->get_script();
-			info.in_editor = scr.is_valid() && scr->is_tool();
+			info.in_editor = scr.is_valid() && (scr->is_tool() || ScriptServer::is_scripting_enabled());
 			info.node->set_name(info.name);
 		}
 
@@ -504,7 +504,7 @@ void EditorAutoloadSettings::update_autoload() {
 				info.node = old_info.node;
 				if (info.node && info.node->is_inside_tree()) {
 					Ref<Script> scr = info.node->get_script();
-					info.in_editor = scr.is_valid() && scr->is_tool();
+					info.in_editor = scr.is_valid() && (scr->is_tool() || ScriptServer::is_scripting_enabled());
 					if (info.is_singleton == old_info.is_singleton && info.in_editor == old_info.in_editor) {
 						to_remove.erase(name);
 						need_to_add = false;
@@ -567,7 +567,7 @@ void EditorAutoloadSettings::update_autoload() {
 		info->node->set_name(info->name);
 
 		Ref<Script> scr = info->node->get_script();
-		info->in_editor = scr.is_valid() && scr->is_tool();
+		info->in_editor = scr.is_valid() && (scr->is_tool() || ScriptServer::is_scripting_enabled());
 
 		if (info->in_editor) {
 			//defer so references are all valid on _ready()

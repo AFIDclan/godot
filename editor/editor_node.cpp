@@ -8385,7 +8385,9 @@ EditorNode::EditorNode() {
 #endif // PHYSICS_2D_DISABLED
 
 		// No scripting by default if in editor (except for tool).
-		ScriptServer::set_scripting_enabled(false);
+		// (tbd fork: agent_bridge/live_world runs the game's world inside the editor, so its scripts run; the nodes of
+		// edited scenes still get placeholders: ScriptServer::EditInstancing.)
+		ScriptServer::set_scripting_enabled(bool(GLOBAL_GET("agent_bridge/live_world")) && DisplayServer::get_singleton()->get_name() != "headless");
 
 		if (!DisplayServer::get_singleton()->is_touchscreen_available()) {
 			// Only if no touchscreen ui hint, disable emulation just in case.

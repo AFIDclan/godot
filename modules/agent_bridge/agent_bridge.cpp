@@ -71,7 +71,7 @@ void AgentBridge::_error_handler(void *p_this, const char *p_func, const char *p
 	String kind = _error_handler_type_string(p_type);
 	String text = msg + "\n   at: " + String::utf8(p_func) + " (" + file + ":" + itos(p_line) + ")";
 	self->_add_log(kind, text);
-	if (self->attached && (p_type == ERR_HANDLER_SCRIPT || msg.contains("Parse Error")) && file.begins_with("res://")) {
+	if ((self->attached || self->live) && (p_type == ERR_HANDLER_SCRIPT || msg.contains("Parse Error")) && file.begins_with("res://")) {
 		MutexLock lock(self->log_mutex);
 		if (self->pending_script_errors.size() < 20) {
 			self->pending_script_errors.push_back(kind + ": " + text);
@@ -547,6 +547,8 @@ String AgentBridge::eval_source(const String &p_code, const Vector<String> &p_va
 void AgentBridge::initialize() {
 	GLOBAL_DEF(PropertyInfo(Variant::STRING, "agent_bridge/commands_script", PROPERTY_HINT_FILE, "*.gd"), "res://dev/agent_commands.gd");
 	GLOBAL_DEF("agent_bridge/main_switches", "");
+	// the game's scripts run in the editor too, so its world can be built live inside it (README, "The live world")
+	GLOBAL_DEF_RST("agent_bridge/live_world", false);
 	if (Engine::get_singleton()->is_editor_hint() || !EngineDebugger::is_active()) {
 		return;
 	}
@@ -567,25 +569,181 @@ void AgentBridge::_game_start() {
 	started = true;
 	_hook();
 	SceneTree *st = SceneTree::get_singleton();
+	if (st) {
+		_add_commands(st->get_root());
+	}
+	_send_hello();
+}
+
+Node *AgentBridge::_add_commands(Node *p_parent) {
 	String path = GLOBAL_GET("agent_bridge/commands_script");
-	if (st && !path.is_empty() && ResourceLoader::exists(path)) {
-		Ref<Script> s = ResourceLoader::load(path);
-		if (s.is_valid() && s->can_instantiate()) {
-			Object *o = ClassDB::instantiate(s->get_instance_base_type());
-			Node *n = Object::cast_to<Node>(o);
-			if (n) {
-				n->set_script(s);
-				n->set_name("AgentCommands");
-				st->get_root()->add_child(n);
-			} else if (o) {
-				memdelete(o);
-				ERR_PRINT("AgentBridge: " + path + " must extend Node.");
-			}
-		} else {
-			ERR_PRINT("AgentBridge: " + path + " doesn't load (a parse error?).");
+	if (path.is_empty() || !ResourceLoader::exists(path)) {
+		return nullptr;
+	}
+	Ref<Script> s = ResourceLoader::load(path);
+	if (s.is_null() || !s->can_instantiate()) {
+		ERR_PRINT("AgentBridge: " + path + " doesn't load (a parse error?).");
+		return nullptr;
+	}
+	Object *o = ClassDB::instantiate(s->get_instance_base_type());
+	Node *n = Object::cast_to<Node>(o);
+	if (!n) {
+		if (o) {
+			memdelete(o);
+		}
+		ERR_PRINT("AgentBridge: " + path + " must extend Node.");
+		return nullptr;
+	}
+	n->set_script(s);
+	n->set_name("AgentCommands");
+	p_parent->add_child(n);
+	return n;
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// The live world (the editor)
+
+Viewport *AgentBridge::_root() const {
+	if (live) {
+		if (Viewport *v = ObjectDB::get_instance<Viewport>(live_viewport)) {
+			return v;
+		}
+	}
+	return SceneTree::get_singleton()->get_root();
+}
+
+Node *AgentBridge::_scene() const {
+	if (live) {
+		if (Node *n = ObjectDB::get_instance<Node>(live_scene)) {
+			return n;
+		}
+	}
+	return Engine::get_singleton()->is_editor_hint() ? nullptr : SceneTree::get_singleton()->get_current_scene();
+}
+
+Node *AgentBridge::get_live_scene() const {
+	return live ? ObjectDB::get_instance<Node>(live_scene) : nullptr;
+}
+
+void AgentBridge::_send(const String &p_message, const Array &p_data) {
+	if (live) {
+		if (live_sink.is_valid()) {
+			live_sink.call(p_message, p_data);
+		}
+		return;
+	}
+	if (EngineDebugger::is_active()) {
+		EngineDebugger::get_singleton()->send_message(p_message, p_data);
+	}
+}
+
+void AgentBridge::live_attach(Node *p_viewport, Node *p_scene) {
+	Viewport *v = Object::cast_to<Viewport>(p_viewport);
+	ERR_FAIL_COND_MSG(!Engine::get_singleton()->is_editor_hint(), "live_attach: in the editor only.");
+	ERR_FAIL_COND(!v || !p_scene);
+	live_viewport = v->get_instance_id();
+	live_scene = p_scene->get_instance_id();
+	live = true;
+	_hook();
+	if (!ObjectDB::get_instance(live_commands)) {
+		if (Node *n = _add_commands(v)) {
+			live_commands = n->get_instance_id();
 		}
 	}
 	_send_hello();
+}
+
+bool AgentBridge::_live_turn(const String &p_op, const Dictionary &p_args) const {
+	return !live || !live_gate.is_valid() || bool(live_gate.call(p_args.get("_agent", String()), p_op, p_args));
+}
+
+void AgentBridge::live_request(int p_req, const String &p_op, const Dictionary &p_args) {
+	if (!_live_turn(p_op, p_args)) {
+		live_queue.push_back({ p_req, p_op, p_args });
+		return;
+	}
+	_handle(p_req, p_op, p_args);
+}
+
+bool AgentBridge::watch_files() {
+	return file_watch.is_running() || file_watch.start(ProjectSettings::get_singleton()->globalize_path("res://"));
+}
+
+// Every live object of a class (or of one extending it): what no list of nodes or resources names, such as a shader
+// made at run time. Debug builds.
+Array AgentBridge::live_objects(const String &p_class) {
+	struct Find {
+		StringName cls;
+		Array found;
+	} find;
+	find.cls = p_class;
+#ifdef DEBUG_ENABLED
+	ObjectDB::debug_objects([](Object *p_object, void *p_find) {
+		Find *f = (Find *)p_find;
+		if (!p_object->is_class(f->cls)) {
+			return;
+		}
+		RefCounted *rc = Object::cast_to<RefCounted>(p_object);
+		if (rc) {
+			Ref<RefCounted> ref(rc); // (Empty when it's on its way out.)
+			if (ref.is_valid()) {
+				f->found.push_back(ref);
+			}
+		} else {
+			f->found.push_back(p_object);
+		}
+	},
+			&find);
+#endif
+	return find.found;
+}
+
+PackedStringArray AgentBridge::take_changed_files() {
+	PackedStringArray out;
+	for (const String &c : file_watch.take()) {
+		if (c == "*") {
+			out.push_back(c);
+		} else if (!c.begins_with(".")) { // (.godot, .scratch)
+			out.push_back("res://" + c);
+		}
+	}
+	return out;
+}
+
+void AgentBridge::live_detach() {
+	if (!live) {
+		return;
+	}
+	for (const Waiting &w : live_queue) {
+		_reply_error(w.req, "the live world was stopped", get_log_cursor());
+	}
+	live_queue.clear();
+	for (const Task &t : tasks) {
+		_reply_error(t.req, "the live world was stopped", get_log_cursor());
+	}
+	tasks.clear();
+	_send("agent:bye", Array());
+	if (Node *n = ObjectDB::get_instance<Node>(live_commands)) {
+		n->queue_free();
+	}
+	live_commands = ObjectID();
+	commands.clear();
+	command_order.clear();
+	camera_hold = false;
+	live = false;
+}
+
+// (OS keeps set_cmdline for Main; the live world starts the game's scripts with switches of their own)
+struct UserArgs : public OS {
+	using OS::set_cmdline;
+};
+
+void AgentBridge::set_user_args(const PackedStringArray &p_args) {
+	List<String> args;
+	for (const String &a : p_args) {
+		args.push_back(a);
+	}
+	(OS::get_singleton()->*(&UserArgs::set_cmdline))(OS::get_singleton()->get_executable_path().utf8().get_data(), OS::get_singleton()->get_cmdline_args(), args);
 }
 
 void AgentBridge::_hook() {
@@ -622,7 +780,7 @@ Dictionary AgentBridge::_hello_info() const {
 	Dictionary d;
 	d["pid"] = OS::get_singleton()->get_process_id();
 	SceneTree *st = SceneTree::get_singleton();
-	Node *cs = st ? st->get_current_scene() : nullptr;
+	Node *cs = st ? _scene() : nullptr;
 	d["scene"] = cs ? cs->get_scene_file_path() : String();
 	d["commands"] = get_commands();
 	PackedStringArray sw;
@@ -632,18 +790,15 @@ Dictionary AgentBridge::_hello_info() const {
 	d["switches"] = sw;
 	d["engine"] = GODOT_VERSION_FULL_BUILD;
 	if (st) {
-		d["window"] = to_json(st->get_root()->get_size());
+		d["window"] = to_json(_root()->get_visible_rect().size);
 	}
 	return d;
 }
 
 void AgentBridge::_send_hello() {
-	if (!EngineDebugger::is_active()) {
-		return;
-	}
 	Array a;
 	a.push_back(_hello_info());
-	EngineDebugger::get_singleton()->send_message("agent:hello", a);
+	_send("agent:hello", a);
 	commands_dirty = false;
 }
 
@@ -674,7 +829,7 @@ void AgentBridge::_reply(int p_req, const Dictionary &p_result, uint64_t p_log_f
 	Array a;
 	a.push_back(p_req);
 	a.push_back(r);
-	EngineDebugger::get_singleton()->send_message("agent:reply", a);
+	_send("agent:reply", a);
 }
 
 void AgentBridge::_reply_error(int p_req, const String &p_error, uint64_t p_log_from) {
@@ -703,14 +858,14 @@ void AgentBridge::_add_image(Dictionary &r_result, const Ref<Image> &p_image, co
 	}
 	Ref<Image> img = image_fit(full, int(p_args.get("width", 1280)));
 	Array images = r_result.get("images", Array());
-	images.push_back(image_payload(img, p_args.get("format", "png"), MAX_IMAGE_BYTES));
+	images.push_back(image_payload(img, p_args.get("format", "jpg"), MAX_IMAGE_BYTES));
 	r_result["images"] = images;
 }
 
 Dictionary AgentBridge::_shot(const Dictionary &p_args) const {
 	Dictionary r;
 	SceneTree *st = SceneTree::get_singleton();
-	Ref<Image> img = st->get_root()->get_texture()->get_image();
+	Ref<Image> img = _root()->get_texture()->get_image();
 	if (img.is_null()) {
 		r["ok"] = false;
 		r["error"] = "no picture (the window minimised?)";
@@ -724,7 +879,7 @@ Dictionary AgentBridge::_shot(const Dictionary &p_args) const {
 bool AgentBridge::_shot_setup(Task &r_task, String &r_error) {
 #ifndef _3D_DISABLED
 	SceneTree *st = SceneTree::get_singleton();
-	Viewport *vp = st->get_root();
+	Viewport *vp = _root();
 	Camera3D *cur = vp->get_camera_3d();
 	if (r_task.args.has("camera")) {
 		// (through a given camera: it made current for the picture, the one before put back)
@@ -761,7 +916,7 @@ bool AgentBridge::_shot_setup(Task &r_task, String &r_error) {
 		r_error = "nothing visible to draw under " + String(r_task.args["isolate"]);
 		return false;
 	}
-	TypedArray<Node> all = st->get_root()->find_children("*", "GeometryInstance3D", true, false);
+	TypedArray<Node> all = _root()->find_children("*", "GeometryInstance3D", true, false);
 	for (const Variant &v : all) {
 		GeometryInstance3D *g = Object::cast_to<GeometryInstance3D>(v.get_validated_object());
 		if (g && g->is_visible() && g != target && !target->is_ancestor_of(g)) {
@@ -769,7 +924,7 @@ bool AgentBridge::_shot_setup(Task &r_task, String &r_error) {
 			r_task.hidden.push_back(g->get_instance_id());
 		}
 	}
-	TypedArray<Node> layers = st->get_root()->find_children("*", "CanvasLayer", true, false);
+	TypedArray<Node> layers = _root()->find_children("*", "CanvasLayer", true, false);
 	for (const Variant &v : layers) {
 		CanvasLayer *l = Object::cast_to<CanvasLayer>(v.get_validated_object());
 		if (l && l->is_visible()) {
@@ -789,7 +944,7 @@ bool AgentBridge::_shot_setup(Task &r_task, String &r_error) {
 			relayer(g);
 		}
 	}
-	TypedArray<Node> lights = st->get_root()->find_children("*", "Light3D", true, false);
+	TypedArray<Node> lights = _root()->find_children("*", "Light3D", true, false);
 	for (const Variant &v : lights) {
 		if (VisualInstance3D *l = Object::cast_to<VisualInstance3D>(v.get_validated_object())) {
 			relayer(l);
@@ -805,7 +960,7 @@ bool AgentBridge::_shot_setup(Task &r_task, String &r_error) {
 	}
 	double fov = r_task.args.get("fov", 40.0);
 	cam->set_fov(fov);
-	st->get_root()->add_child(cam);
+	_root()->add_child(cam);
 	double yaw = Math::deg_to_rad(double(r_task.args.get("yaw", 35.0)));
 	double pitch = Math::deg_to_rad(double(r_task.args.get("pitch", -20.0)));
 	Basis b = Basis::from_euler(Vector3(pitch, yaw, 0.0));
@@ -868,16 +1023,16 @@ void AgentBridge::_shot_restore(Task &p_task) {
 
 Node *AgentBridge::_node(const String &p_path, String &r_error) const {
 	SceneTree *st = SceneTree::get_singleton();
-	Node *base = st->get_current_scene();
+	Node *base = _scene();
 	if (!base) {
-		base = st->get_root();
+		base = _root();
 	}
 	if (p_path.is_empty() || p_path == ".") {
 		return base;
 	}
 	Node *n = nullptr;
 	if (p_path.begins_with("/")) {
-		n = st->get_root()->get_node_or_null(NodePath(p_path));
+		n = _root()->get_node_or_null(NodePath(p_path));
 	} else {
 		n = base->get_node_or_null(NodePath(p_path));
 		if (!n) {
@@ -899,7 +1054,7 @@ static Dictionary _value_result(const Variant &p_value, const Dictionary &p_args
 		Ref<Image> img = v;
 		if (img.is_valid()) {
 			Ref<Image> fit = AgentBridge::image_fit(img, int(p_args.get("width", 1280)));
-			images.push_back(AgentBridge::image_payload(fit, p_args.get("format", "png"), MAX_IMAGE_BYTES));
+			images.push_back(AgentBridge::image_payload(fit, p_args.get("format", "jpg"), MAX_IMAGE_BYTES));
 			return true;
 		}
 		return false;
@@ -975,10 +1130,10 @@ Variant AgentBridge::_run_code(const String &p_code, int p_req, uint64_t p_log_f
 	Ref<RefCounted> inst;
 	inst.instantiate();
 	inst->set_script(script);
-	inst->set("root", st->get_root().ptr());
-	inst->set("scene", st->get_current_scene());
+	inst->set("root", _root());
+	inst->set("scene", _scene());
 	inst->set("tree", st);
-	inst->set("camera", st->get_root()->get_camera_3d());
+	inst->set("camera", _root()->get_camera_3d());
 	Callable::CallError ce;
 	Variant ret = inst->callp("run", nullptr, 0, ce);
 	if (ce.error != Callable::CallError::CALL_OK) {
@@ -999,7 +1154,7 @@ Dictionary AgentBridge::_camera(const Dictionary &p_args, String &r_error) {
 	Dictionary r;
 #ifndef _3D_DISABLED
 	SceneTree *st = SceneTree::get_singleton();
-	Window *root = st->get_root();
+	Viewport *root = _root();
 	if (bool(p_args.get("release", false))) {
 		_camera_release();
 		Camera3D *c = root->get_camera_3d();
@@ -1128,7 +1283,7 @@ void AgentBridge::_set_ui_hidden(bool p_hidden) {
 		return;
 	}
 	SceneTree *st = SceneTree::get_singleton();
-	TypedArray<Node> layers = st->get_root()->find_children("*", "CanvasLayer", true, false);
+	TypedArray<Node> layers = _root()->find_children("*", "CanvasLayer", true, false);
 	for (const Variant &v : layers) {
 		CanvasLayer *l = Object::cast_to<CanvasLayer>(v.get_validated_object());
 		if (l && l->is_visible()) {
@@ -1213,7 +1368,7 @@ Ref<InputEvent> AgentBridge::_make_event(const Dictionary &p_args, bool p_presse
 				pos = Vector2(a[0], a[1]);
 			}
 		} else {
-			pos = SceneTree::get_singleton()->get_root()->get_mouse_position();
+			pos = _root()->get_mouse_position();
 		}
 		ev->set_position(pos);
 		ev->set_global_position(pos);
@@ -1224,7 +1379,7 @@ Ref<InputEvent> AgentBridge::_make_event(const Dictionary &p_args, bool p_presse
 		Vector2 rel = a.size() >= 2 ? Vector2(a[0], a[1]) : Vector2();
 		Ref<InputEventMouseMotion> ev;
 		ev.instantiate();
-		Vector2 pos = SceneTree::get_singleton()->get_root()->get_mouse_position();
+		Vector2 pos = _root()->get_mouse_position();
 		ev->set_position(pos);
 		ev->set_global_position(pos);
 		ev->set_relative(rel);
@@ -1259,8 +1414,8 @@ Dictionary AgentBridge::_monitors_now() const {
 	d["buffer_mb"] = Math::snapped(rs->get_rendering_info(RSE::RENDERING_INFO_BUFFER_MEM_USED) / mb, 0.1);
 	SceneTree *st = SceneTree::get_singleton();
 	if (st) {
-		Window *root = st->get_root();
-		d["window"] = to_json(root->get_size());
+		Viewport *root = _root();
+		d["window"] = to_json(root->get_visible_rect().size);
 		d["scale_3d"] = root->get_scaling_3d_scale();
 		d["paused"] = st->is_paused();
 		d["suspended"] = st->is_suspended();
@@ -1347,6 +1502,16 @@ void AgentBridge::_finish_record(Task &p_task) {
 }
 
 void AgentBridge::_on_process_frame() {
+	// the live world's calls waiting for their turn, in the order they came
+	for (uint32_t i = 0; i < live_queue.size();) {
+		if (!_live_turn(live_queue[i].op, live_queue[i].args)) {
+			i++;
+			continue;
+		}
+		const Waiting w = live_queue[i];
+		live_queue.remove_at(i);
+		_handle(w.req, w.op, w.args);
+	}
 	// errors in the project's scripts reported to the editor (the instance's watchdog, the dock)
 	Vector<String> errs;
 	{
@@ -1360,13 +1525,13 @@ void AgentBridge::_on_process_frame() {
 		d["kind"] = "script_error";
 		d["lines"] = Variant(errs);
 		a.push_back(d);
-		EngineDebugger::get_singleton()->send_message("agent:event", a);
+		_send("agent:event", a);
 	}
 	if (commands_dirty && EngineDebugger::is_active()) {
 		commands_dirty = false;
 		Array a;
 		a.push_back(get_commands());
-		EngineDebugger::get_singleton()->send_message("agent:commands", a);
+		_send("agent:commands", a);
 	}
 
 	if (tasks.is_empty()) {
@@ -1427,7 +1592,7 @@ void AgentBridge::_on_process_frame() {
 				}
 			} break;
 			case Task::MONITORS: {
-				RID vp = st->get_root()->get_viewport_rid();
+				RID vp = _root()->get_viewport_rid();
 				if (t.frames_left > 0) { // (warm-up: the measures switched on settle)
 					t.frames_left--;
 					t.last_usec = now;
@@ -1457,7 +1622,7 @@ void AgentBridge::_on_process_frame() {
 			case Task::RECORD: {
 				double real_ms = (now - t.last_usec) / 1000.0;
 				t.last_usec = now;
-				Ref<Image> img = st->get_root()->get_texture()->get_image();
+				Ref<Image> img = _root()->get_texture()->get_image();
 				if (img.is_valid()) {
 					Ref<Image> fit = image_fit(img, int(t.args.get("width", 960)));
 					fit->save_jpg(t.dir.path_join(vformat("f_%05d.jpg", t.recorded)), 0.9);
@@ -1534,10 +1699,10 @@ void AgentBridge::_handle(int p_req, const String &p_op, const Dictionary &p_arg
 		e.instantiate();
 		Vector<String> names = { "root", "scene", "tree", "camera" };
 		Array inputs;
-		inputs.push_back(st->get_root().ptr());
-		inputs.push_back(st->get_current_scene());
+		inputs.push_back(_root());
+		inputs.push_back(_scene());
 		inputs.push_back(st);
-		inputs.push_back(st->get_root()->get_camera_3d());
+		inputs.push_back(_root()->get_camera_3d());
 		// (the engine's singletons and the root's children (autoloads, the scene) by name)
 		List<Engine::Singleton> singles;
 		Engine::get_singleton()->get_singletons(&singles);
@@ -1559,7 +1724,7 @@ void AgentBridge::_handle(int p_req, const String &p_op, const Dictionary &p_arg
 			_reply_error(p_req, e->get_error_text(), log_from);
 			return;
 		}
-		Variant v = e->execute(inputs, st->get_current_scene(), false);
+		Variant v = e->execute(inputs, _scene(), false);
 		if (e->has_execute_failed()) {
 			_reply_error(p_req, e->get_error_text(), log_from);
 			return;
@@ -1694,7 +1859,7 @@ void AgentBridge::_handle(int p_req, const String &p_op, const Dictionary &p_arg
 			_reply(p_req, r, log_from);
 			return;
 		}
-		RenderingServer::get_singleton()->viewport_set_measure_render_time(st->get_root()->get_viewport_rid(), true);
+		RenderingServer::get_singleton()->viewport_set_measure_render_time(_root()->get_viewport_rid(), true);
 		Task t;
 		t.kind = Task::MONITORS;
 		t.req = p_req;
@@ -1748,6 +1913,8 @@ void AgentBridge::_handle(int p_req, const String &p_op, const Dictionary &p_arg
 			return;
 		}
 		_reply(p_req, _value_result(v, cargs), log_from);
+	} else if (p_op == "quit" && live) {
+		_reply_error(p_req, "this is the live world in the editor: `world` op stop ends it", log_from);
 	} else if (p_op == "quit") {
 		Dictionary r;
 		_reply(p_req, r, log_from);
@@ -1765,6 +1932,18 @@ void AgentBridge::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("has_command", "name"), &AgentBridge::has_command);
 	ClassDB::bind_method(D_METHOD("get_commands"), &AgentBridge::get_commands);
 	ClassDB::bind_method(D_METHOD("is_attached"), &AgentBridge::is_attached);
+	ClassDB::bind_method(D_METHOD("live_attach", "viewport", "scene"), &AgentBridge::live_attach);
+	ClassDB::bind_method(D_METHOD("live_detach"), &AgentBridge::live_detach);
+	ClassDB::bind_method(D_METHOD("is_live"), &AgentBridge::is_live);
+	ClassDB::bind_method(D_METHOD("current_scene"), &AgentBridge::current_scene);
+	ClassDB::bind_method(D_METHOD("set_live_handler", "handler"), &AgentBridge::set_live_handler);
+	ClassDB::bind_method(D_METHOD("set_live_gate", "gate"), &AgentBridge::set_live_gate);
+	ClassDB::bind_method(D_METHOD("is_live_busy"), &AgentBridge::is_live_busy);
+	ClassDB::bind_method(D_METHOD("watch_files"), &AgentBridge::watch_files);
+	ClassDB::bind_method(D_METHOD("live_objects", "class"), &AgentBridge::live_objects);
+	ClassDB::bind_method(D_METHOD("take_changed_files"), &AgentBridge::take_changed_files);
+	ClassDB::bind_method(D_METHOD("release_camera"), &AgentBridge::release_camera);
+	ClassDB::bind_method(D_METHOD("set_user_args", "args"), &AgentBridge::set_user_args);
 	ClassDB::bind_method(D_METHOD("get_log_cursor"), &AgentBridge::get_log_cursor);
 	ClassDB::bind_method(D_METHOD("get_log", "since", "max", "errors_only"), &AgentBridge::get_log, DEFVAL(0), DEFVAL(200), DEFVAL(false));
 }
