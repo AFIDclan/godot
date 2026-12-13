@@ -435,6 +435,7 @@ public:
 		int lightmap_slice_index;
 		uint32_t lightmap_cull_index;
 		Vector<Color> lightmap_sh; //spherical harmonic
+		bool own_light_capture = false; // lightmap_sh given by the game (instance_geometry_set_light_capture), not by a LightmapGI
 
 		AABB aabb;
 		AABB transformed_aabb;
@@ -1034,6 +1035,7 @@ public:
 	virtual void instance_set_surface_override_material(RID p_instance, int p_surface, RID p_material);
 	virtual void instance_set_visible(RID p_instance, bool p_visible);
 	virtual void instance_geometry_set_transparency(RID p_instance, float p_transparency);
+	virtual void instance_geometry_set_light_capture(RID p_instance, const Vector<Color> &p_sh);
 
 	virtual void instance_teleport(RID p_instance);
 

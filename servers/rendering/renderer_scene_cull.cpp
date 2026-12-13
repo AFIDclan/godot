@@ -972,6 +972,23 @@ void RendererSceneCull::instance_set_pivot_data(RID p_instance, float p_sorting_
 	}
 }
 
+void RendererSceneCull::instance_geometry_set_light_capture(RID p_instance, const Vector<Color> &p_sh) {
+	Instance *instance = instance_owner.get_or_null(p_instance);
+	ERR_FAIL_NULL(instance);
+	ERR_FAIL_COND_MSG(!p_sh.is_empty() && p_sh.size() != 9, "A light capture is 9 colors (spherical harmonics of order 2), or none.");
+	if (p_sh.is_empty() && !instance->own_light_capture) {
+		return;
+	}
+	instance->own_light_capture = !p_sh.is_empty();
+	instance->lightmap_sh = p_sh;
+	instance->lightmap_target_sh = p_sh;
+	if ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK && instance->base_data) {
+		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(instance->base_data);
+		ERR_FAIL_NULL(geom->geometry_instance);
+		geom->geometry_instance->set_lightmap_capture(instance->own_light_capture ? p_sh.ptr() : nullptr);
+	}
+}
+
 void RendererSceneCull::instance_geometry_set_transparency(RID p_instance, float p_transparency) {
 	Instance *instance = instance_owner.get_or_null(p_instance);
 	ERR_FAIL_NULL(instance);
@@ -1715,7 +1732,9 @@ void RendererSceneCull::_update_instance(Instance *p_instance) const {
 			}
 		}
 
-		if (!p_instance->lightmap && geom->lightmap_captures.size()) {
+		if (p_instance->own_light_capture) {
+			// The game keeps it up to date.
+		} else if (!p_instance->lightmap && geom->lightmap_captures.size()) {
 			//affected by lightmap captures, must update capture info!
 			_update_instance_lightmap_captures(p_instance);
 		} else {

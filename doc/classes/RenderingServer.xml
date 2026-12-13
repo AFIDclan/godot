@@ -1950,6 +1950,14 @@
 				Sets the per-instance shader uniform on the specified 3D geometry instance. Equivalent to [method GeometryInstance3D.set_instance_shader_parameter].
 			</description>
 		</method>
+		<method name="instance_geometry_set_light_capture">
+			<return type="void" />
+			<param index="0" name="instance" type="RID" />
+			<param index="1" name="sh" type="PackedColorArray" />
+			<description>
+				Gives the instance its own light capture: the light round it as 9 colors of spherical harmonics (order 2, the same as a [LightmapGIData]'s captures), used in place of a [LightmapGI]'s, [VoxelGI] or SDFGI. An empty array takes it away. The caller keeps it up to date when the instance moves.
+			</description>
+		</method>
 		<method name="instance_geometry_set_transparency">
 			<return type="void" />
 			<param index="0" name="instance" type="RID" />

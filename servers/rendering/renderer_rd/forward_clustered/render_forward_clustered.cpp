@@ -5069,6 +5069,7 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_use_lightmap(
 }
 
 void RenderForwardClustered::GeometryInstanceForwardClustered::set_lightmap_capture(const Color *p_sh9) {
+	const bool had = lightmap_sh != nullptr;
 	if (p_sh9) {
 		if (lightmap_sh == nullptr) {
 			lightmap_sh = RenderForwardClustered::get_singleton()->geometry_instance_lightmap_sh.alloc();
@@ -5081,7 +5082,10 @@ void RenderForwardClustered::GeometryInstanceForwardClustered::set_lightmap_capt
 			lightmap_sh = nullptr;
 		}
 	}
-	_mark_dirty();
+	// Its values are read every frame: the surfaces' caches only care whether there is one.
+	if (had != (lightmap_sh != nullptr)) {
+		_mark_dirty();
+	}
 }
 
 void RenderForwardClustered::geometry_instance_free(RenderGeometryInstance *p_geometry_instance) {
