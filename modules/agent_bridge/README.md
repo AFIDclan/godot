@@ -8,7 +8,8 @@ do, in any scene, with nothing added per scene. The user watches the agents work
 
 - **Editor side** (`editor/`, editor builds only)
   - `AgentMCPServer` (`agent_mcp_server.*`): MCP over streamable HTTP (JSON-RPC 2.0, protocol 2025-11-25 / 06-18 /
-    03-26 / 2024-11-05), `POST /mcp` answering `application/json` (no server-sent stream: `GET` is 405), sessions by
+    03-26 / 2024-11-05), `POST /mcp` answering `application/json`, or for a call still running after 5 s an event stream kept alive with comments
+    (Claude Code drops a request unanswered for 60 s); no stream of its own (`GET` is 405), sessions by
     `Mcp-Session-Id` (an unknown id is adopted, so clients survive an editor restart), `DELETE` ends one, `GET /health`.
     Bound to **127.0.0.1** only, port **24700** (`AGENT_BRIDGE_PORT`; `0` off); not started in a headless editor
     (imports, bakes). Origin checked (local pages only). Polled on the editor's main thread each frame: editor tools run
@@ -72,7 +73,8 @@ of the property it replaces. Picture `save` paths: `res://` / `user://`, absolut
 ## Game instances
 
 `play` launches `OS.create_instance` with what `EditorRun` passes (`--path`, `--remote-debug`, `--editor-pid`) plus
-`--audio-driver Dummy` (unless `audio`), the agent's Godot `flags`, `--scene` and, after `--`, the game's `switches`;
+`--audio-driver Dummy` (unless `audio`), the agent's Godot `flags`, `--scene` and, after `--`, the game's `switches`
+(the main scene: with the project setting `agent_bridge/main_switches` before them, a quick boot say, unless `full`);
 it waits for the game's hello (its first frame). Each instance has a time cap (`max_seconds`, 1800), can be killed on a
 script error in a project script (`kill_on_script_error`), and is listed with its owner; game tools default to the
 caller's latest instance. A machine-wide run limit: `AGENT_BRIDGE_LOCKS` (lock files, `;`-separated) — each game claims

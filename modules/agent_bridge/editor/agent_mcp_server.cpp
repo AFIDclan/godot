@@ -38,6 +38,8 @@
 
 static constexpr int DEFAULT_PORT = 24700;
 static constexpr int MAX_REQUEST = 32 * 1024 * 1024;
+static constexpr uint64_t STREAM_AFTER_MS = 5000;
+static constexpr uint64_t STREAM_PING_MS = 10000;
 static const char *PROTOCOLS[] = { "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05" };
 
 static uint64_t _now() {
@@ -304,6 +306,14 @@ void AgentMCPServer::_send_http(int p_conn, int p_status, const String &p_body, 
 	if (!c) {
 		return;
 	}
+	if (c->streaming) {
+		_send_chunk(*c, "event: message\ndata: " + p_body + "\n\n");
+		_send_chunk(*c, String());
+		c->streaming = false;
+		c->busy = false;
+		c->last_msec = _now();
+		return;
+	}
 	CharString b = p_body.utf8();
 	String head = vformat("HTTP/1.1 %d %s\r\n", p_status, _reason(p_status));
 	if (!p_body.is_empty()) {
@@ -322,6 +332,38 @@ void AgentMCPServer::_send_http(int p_conn, int p_status, const String &p_body, 
 		}
 	}
 	c->busy = false;
+	c->last_msec = _now();
+}
+
+// One chunk of a streamed answer (an empty one ends it).
+void AgentMCPServer::_send_chunk(Conn &c, const String &p_text) {
+	if (c.peer->get_status() != StreamPeerSocket::STATUS_CONNECTED) {
+		return;
+	}
+	CharString b = p_text.utf8();
+	CharString h = (String::num_int64(b.length(), 16) + "\r\n").utf8();
+	c.peer->put_data((const uint8_t *)h.get_data(), h.length());
+	if (b.length() > 0) {
+		c.peer->put_data((const uint8_t *)b.get_data(), b.length());
+	}
+	c.peer->put_data((const uint8_t *)"\r\n", 2);
+}
+
+// A call still waiting after STREAM_AFTER_MS: the client gives up on a request without an answer (Claude Code: 60 s), so
+// its headers go out now as an event stream, kept alive with comments; _send_http puts the result in it.
+void AgentMCPServer::_stream_wait(int p_conn) {
+	Conn *c = conns.getptr(p_conn);
+	if (!c || c->peer->get_status() != StreamPeerSocket::STATUS_CONNECTED) {
+		return;
+	}
+	if (!c->streaming) {
+		CharString h = String("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\nCache-Control: no-store\r\n\r\n").utf8();
+		c->peer->put_data((const uint8_t *)h.get_data(), h.length());
+		c->streaming = true;
+	} else if (_now() - c->last_msec < STREAM_PING_MS) {
+		return;
+	}
+	_send_chunk(*c, ": waiting\n\n");
 	c->last_msec = _now();
 }
 
@@ -577,7 +619,7 @@ void AgentMCPServer::_build_tools() {
 			Array{ R("op", "string", "scan | reimport"), P("paths", "array", "reimport: res:// paths.") });
 	// --- play
 	_add_tool("play", KIND_PLAY, "", "Start a game instance: the editor's own binary, windowed, the debugger attached (the game_* tools then reach it). Waits for the game's first frame. Game switches (the project's own, after `--`) go in `switches`. Audio off unless `audio`.",
-			Array{ P("scene", "string", "'main' (default), 'current' (the edited scene) or a res:// scene."), P("switches", "string|array", "The game's switches, e.g. 'nonpc cb_nosmoke quality=2'."), P("flags", "string|array", "Godot flags, e.g. '--resolution 1600x900'."), P("audio", "boolean", "Keep sound (default off: --audio-driver Dummy)."), P("max_seconds", "integer", "Time cap: killed after this (default 1800)."), P("kill_on_script_error", "boolean", "Kill it on a SCRIPT ERROR / Parse Error in a project script (default false: errors come back in results and the dock)."), P("wait", "boolean", "Wait for the game's first frame (default true)."), P("wait_seconds", "integer", "How long (default 300).") });
+			Array{ P("scene", "string", "'main' (default), 'current' (the edited scene) or a res:// scene."), P("switches", "string|array", "The game's switches, e.g. 'nonpc cb_nosmoke quality=2'."), P("flags", "string|array", "Godot flags, e.g. '--resolution 1600x900'."), P("full", "boolean", "The main scene's full start, as a player gets it: without the project's agent switches (setting agent_bridge/main_switches, a quick boot)."), P("audio", "boolean", "Keep sound (default off: --audio-driver Dummy)."), P("max_seconds", "integer", "Time cap: killed after this (default 1800)."), P("kill_on_script_error", "boolean", "Kill it on a SCRIPT ERROR / Parse Error in a project script (default false: errors come back in results and the dock)."), P("wait", "boolean", "Wait for the game's first frame (default true)."), P("wait_seconds", "integer", "How long (default 300).") });
 	_add_tool("stop", KIND_PLAY, "", "Stop game instances (default: yours).", Array{ P("instance", "integer", "This one."), P("all", "boolean", "Every running instance.") });
 	_add_tool("instances", KIND_PLAY, "", "The game instances: id, agent, scene, pid, state, switches, errors.", Array());
 	// --- game
@@ -1436,6 +1478,7 @@ bool AgentMCPServer::_play_tool(Job &p_job, String &r_error) {
 	args.push_back(uri);
 	args.push_back("--editor-pid");
 	args.push_back(itos(OS::get_singleton()->get_process_id()));
+	args.push_back("--ignore-error-breaks"); // (a script error is reported, not a break: it would hold the game, every call hanging)
 	if (!bool(a.get("audio", false))) {
 		args.push_back("--audio-driver");
 		args.push_back("Dummy");
@@ -1464,6 +1507,12 @@ bool AgentMCPServer::_play_tool(Job &p_job, String &r_error) {
 		scene_shown = GLOBAL_GET("application/run/main_scene");
 	}
 	Vector<String> sw = _split_args(a.get("switches", Array()));
+	// (the project's switches for its main scene played by an agent, a quick boot say; full: without them)
+	if (!bool(a.get("full", false)) && (scene == "main" || scene_shown == String(GLOBAL_GET("application/run/main_scene")))) {
+		Vector<String> quick = _split_args(GLOBAL_GET("agent_bridge/main_switches"));
+		quick.append_array(sw);
+		sw = quick;
+	}
 	if (!sw.is_empty()) {
 		args.push_back("--");
 		for (const String &s : sw) {
@@ -1696,6 +1745,9 @@ void AgentMCPServer::_jobs_tick() {
 			String what = j->wait == "hello" ? String("the game's first frame (still loading? see instances; play with wait false and poll)") : String("the answer");
 			_finish_text(id, vformat("timed out after %d s waiting for %s", int((now - j->t0) / 1000), what), true);
 			continue;
+		}
+		if (now - j->t0 > STREAM_AFTER_MS) {
+			_stream_wait(j->conn);
 		}
 		if (j->wait == "frames") {
 			if (--j->frames > 0) {

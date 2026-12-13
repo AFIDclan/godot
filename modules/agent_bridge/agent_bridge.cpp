@@ -546,6 +546,7 @@ String AgentBridge::eval_source(const String &p_code, const Vector<String> &p_va
 
 void AgentBridge::initialize() {
 	GLOBAL_DEF(PropertyInfo(Variant::STRING, "agent_bridge/commands_script", PROPERTY_HINT_FILE, "*.gd"), "res://dev/agent_commands.gd");
+	GLOBAL_DEF("agent_bridge/main_switches", "");
 	if (Engine::get_singleton()->is_editor_hint() || !EngineDebugger::is_active()) {
 		return;
 	}

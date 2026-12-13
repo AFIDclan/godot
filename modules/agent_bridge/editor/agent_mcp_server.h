@@ -58,6 +58,7 @@ private:
 		Ref<StreamPeerTCP> peer;
 		Vector<uint8_t> buf;
 		bool busy = false;
+		bool streaming = false; // (a long call: its answer comes as a server-sent event, see _stream_wait)
 		uint64_t last_msec = 0;
 	};
 	HashMap<int, Conn> conns;
@@ -130,6 +131,8 @@ private:
 	void _poll_conn(Conn &c);
 	void _handle_http(Conn &c, const String &p_method, const String &p_path, const HashMap<String, String> &p_headers, const String &p_body);
 	void _send_http(int p_conn, int p_status, const String &p_body, const String &p_content_type = "application/json", const HashMap<String, String> &p_extra = HashMap<String, String>());
+	void _send_chunk(Conn &c, const String &p_text);
+	void _stream_wait(int p_conn);
 	void _send_rpc_result(int p_conn, const Variant &p_id, const Variant &p_result, const HashMap<String, String> &p_extra = HashMap<String, String>());
 	void _send_rpc_error(int p_conn, const Variant &p_id, int p_code, const String &p_message, int p_http = 200);
 
