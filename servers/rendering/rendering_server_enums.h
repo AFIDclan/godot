@@ -261,6 +261,7 @@ enum LightParam {
 	LIGHT_PARAM_SHADOW_BLUR,
 	LIGHT_PARAM_TRANSMITTANCE_BIAS,
 	LIGHT_PARAM_INTENSITY,
+	LIGHT_PARAM_SHADOW_CONTACT, // tbd: length (m) of the screen-space contact shadow trace, 0 = off
 	LIGHT_PARAM_MAX,
 };
 

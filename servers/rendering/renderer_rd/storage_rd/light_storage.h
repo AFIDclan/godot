@@ -154,7 +154,8 @@ private:
 		float specular_amount;
 		float shadow_opacity;
 
-		float pad[2];
+		float contact_shadow; // tbd: trace length in metres, 0 = off
+		float pad;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -178,9 +179,15 @@ private:
 	};
 
 	uint32_t max_lights;
+
+public:
+	bool get_contact_shadows_used() const { return contact_shadows_used; }
+
+private:
 	uint32_t omni_light_count = 0;
 	uint32_t spot_light_count = 0;
 	uint32_t area_light_count = 0;
+	bool contact_shadows_used = false; // tbd: a light in view asks for contact shadows
 	LightData *omni_lights = nullptr;
 	LightData *spot_lights = nullptr;
 	LightData *area_lights = nullptr;

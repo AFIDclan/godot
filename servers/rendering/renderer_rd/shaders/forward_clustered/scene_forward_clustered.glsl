@@ -1080,6 +1080,53 @@ layout(location = 2) out vec2 motion_vector;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+#if !defined(MODE_RENDER_SDF) && !defined(USE_MULTIVIEW)
+// tbd: contact shadows. A short trace in screen space from the surface toward the light, against the
+// copy of the depth prepass: the fine shadows (a nose, a brow, a strap) a far lamp's shadow map cannot hold.
+#define CONTACT_SHADOWS_USED
+#define CONTACT_SHADOW_STEPS 12
+#undef projection_matrix
+#undef inv_projection_matrix
+float contact_shadow(vec3 p_vertex, vec3 p_normal, vec3 p_light_dir, float p_length) {
+	float dist = -p_vertex.z;
+	float fade = 1.0 - smoothstep(14.0, 18.0, dist);
+	if (fade <= 0.0 || !bool(implementation_data.ss_effects_flags & SCREEN_SPACE_EFFECTS_FLAGS_CONTACT_SHADOWS)) {
+		return 1.0;
+	}
+	// (a surface the light only grazes: the ray runs along it and the depth buffer's steps read as hits, dark speckle
+	// bands. There the tolerance widens, and the trace fades out as the light goes edge-on: such a face is almost
+	// unlit anyway.)
+	float graze = smoothstep(0.0, 0.35, dot(p_normal, p_light_dir));
+	fade *= smoothstep(0.03, 0.3, dot(p_normal, p_light_dir));
+	float tol = (0.003 + dist * 0.0015) * mix(3.0, 1.0, graze);
+	float thick = 0.12 + dist * 0.01;
+	vec3 step_v = p_light_dir * (p_length / float(CONTACT_SHADOW_STEPS));
+	float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+	vec3 start = p_vertex + p_normal * tol;
+	mat4 ip = scene_data_block.data.inv_projection_matrix;
+	for (int i = 0; i < CONTACT_SHADOW_STEPS; i++) {
+		vec3 p = start + step_v * (float(i) + 0.25 + jitter);
+		if (p.z > -0.05) {
+			break;
+		}
+		vec4 c = scene_data_block.data.projection_matrix * vec4(p, 1.0);
+		vec2 uv = c.xy / c.w * 0.5 + 0.5;
+		if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
+			break;
+		}
+		float d = textureLod(sampler2D(depth_buffer, SAMPLER_NEAREST_CLAMP), uv, 0.0).r;
+		float scene_dist = -(ip[2][2] * d + ip[3][2]) / (ip[2][3] * d + ip[3][3]);
+		float diff = -p.z - scene_dist; // > 0: something stands between the eye and this point of the ray
+		if (diff > tol && diff < thick) {
+			return 1.0 - fade;
+		}
+	}
+	return 1.0;
+}
+#define projection_matrix scene_data.projection_matrix
+#define inv_projection_matrix scene_data.inv_projection_matrix
+#endif
+
 #include "../scene_forward_lights_inc.glsl"
 
 #include "../scene_forward_gi_inc.glsl"

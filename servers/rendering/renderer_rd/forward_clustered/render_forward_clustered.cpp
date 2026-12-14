@@ -800,6 +800,10 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	} else {
 		scene_state.ubo.ss_effects_flags = 0;
 	}
+	// tbd: contact shadows read the copy of the depth prepass (binding 24).
+	if (scene_state.contact_shadow_depth && p_render_data->reflection_probe.is_null() && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED) {
+		scene_state.ubo.ss_effects_flags |= (1 << 4);
+	}
 
 	if (uniform_buffer_index >= scene_state.implementation_uniform_buffers.size()) {
 		uint32_t from = scene_state.implementation_uniform_buffers.size();
@@ -2213,6 +2217,18 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		}
 	}
 	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sdfgi || using_voxelgi, normal_roughness_views, rb_data.is_valid() && rb_data->has_voxelgi() ? rb_data->get_voxelgi() : RID());
+
+	// tbd: contact shadows. With a depth prepass and no MSAA, copy its depth where the lighting can read it,
+	// when a light in view asks for the trace.
+	scene_state.contact_shadow_depth = false;
+	if (depth_pre_pass && !is_reflection_probe && rb.is_valid() && rb->get_msaa_3d() == RSE::VIEWPORT_MSAA_DISABLED && rb->get_view_count() == 1 && RendererRD::LightStorage::get_singleton()->get_contact_shadows_used()) {
+		RENDER_TIMESTAMP("Copy Depth (Contact Shadows)");
+		_render_buffers_ensure_depth_texture(p_render_data);
+		if (rb->has_texture(RB_SCOPE_BUFFERS, RB_TEX_BACK_DEPTH)) {
+			_render_buffers_copy_depth_texture(p_render_data);
+			scene_state.contact_shadow_depth = true;
+		}
+	}
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;

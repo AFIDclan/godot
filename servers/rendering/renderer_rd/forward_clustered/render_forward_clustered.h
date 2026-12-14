@@ -420,6 +420,7 @@ private:
 		bool used_screen_texture = false;
 		bool used_normal_texture = false;
 		bool used_depth_texture = false;
+		bool contact_shadow_depth = false; // tbd: the prepass depth was copied for contact shadows this frame
 		bool used_sss = false;
 		bool used_lightmap = false;
 		bool used_opaque_stencil = false;
