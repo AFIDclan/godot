@@ -98,6 +98,10 @@ hvec3 f0_Clear_Coat_To_Surface(hvec3 f0) {
 	return clamp(f0 * (f0 * (half(0.941892) - half(0.263008) * f0) + half(0.346479)) - half(0.0285998), half(0.0), half(1.0));
 }
 
+// tbd: an omni's or a spot's shadow alone (1 lit), without its distance and cone falloff, for the light shader's
+// LIGHT_SHADOW (a skin's reddened penumbra); set by the caller before light_compute. A directional light's is its attenuation.
+float light_shadow_only = 1.0;
+
 void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is_directional, half attenuation, hvec3 f0, half roughness, half metallic, half specular_amount, hvec3 albedo, inout half alpha, vec2 screen_uv, hvec3 energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 		hvec3 backlight,
@@ -160,6 +164,7 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 	float specular_amount_highp = float(specular_amount);
 	vec3 light_color_highp = vec3(light_color);
 	float attenuation_highp = float(attenuation);
+	float shadow_highp = is_directional ? attenuation_highp : light_shadow_only;
 	vec3 diffuse_light_highp = vec3(diffuse_light);
 	vec3 specular_light_highp = vec3(specular_light);
 	bool is_area = false;
@@ -734,6 +739,7 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		shadow *= half(contact_shadow(vertex, vec3(normal), vec3(light_rel_vec_norm), min(omni_lights.data[idx].contact_shadow, float(light_length))));
 	}
 #endif
+	light_shadow_only = float(shadow);
 	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, omni_attenuation * shadow, f0, roughness, metallic, half(omni_lights.data[idx].specular_amount), albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
@@ -941,6 +947,7 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 		shadow *= half(contact_shadow(vertex, vec3(normal), vec3(light_rel_vec_norm), min(spot_lights.data[idx].contact_shadow, float(light_length))));
 	}
 #endif
+	light_shadow_only = float(shadow);
 	light_compute(normal, hvec3(light_rel_vec_norm), eye_vec, size, hvec3(color), false, spot_attenuation * shadow, f0, roughness, metallic, half(spot_lights.data[idx].specular_amount), albedo, alpha, screen_uv, energy_compensation,
 #ifdef LIGHT_BACKLIGHT_USED
 			backlight,
@@ -1201,6 +1208,7 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	float specular_amount_highp = float(area_lights.data[idx].specular_amount);
 	vec3 light_color_highp = vec3(color);
 	float attenuation_highp = float(light_attenuation_ltc);
+	float shadow_highp = 1.0;
 	vec3 diffuse_light_highp = vec3(diffuse_light);
 	vec3 specular_light_highp = vec3(specular_light);
 	bool is_directional = false;
