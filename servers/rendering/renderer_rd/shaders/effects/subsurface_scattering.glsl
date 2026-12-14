@@ -98,7 +98,8 @@ layout(push_constant, std430) uniform Params {
 	float scale;
 
 	float depth_scale;
-	uint pad[3];
+	uint frame;
+	uint pad[2];
 }
 params;
 
@@ -106,11 +107,13 @@ layout(set = 0, binding = 0) uniform sampler2D source_image;
 layout(rgba16f, set = 1, binding = 0) uniform restrict writeonly image2D dest_image;
 layout(set = 2, binding = 0) uniform sampler2D source_depth;
 
-void do_filter(inout vec3 color_accum, inout vec3 divisor, vec2 uv, vec2 step, bool p_skin) {
+void do_filter(inout vec3 color_accum, inout vec3 divisor, vec2 uv, vec2 step, bool p_skin, float p_jitter) {
 	// Accumulate the other samples:
 	for (int i = 1; i < kernel_size; i++) {
 		// Fetch color and depth for current sample:
-		vec2 offset = uv + kernel[i].y * step;
+		// tbd: each pixel takes its samples a little nearer or further (and differently each frame): the kernel's few
+		// discrete rings, which showed as bands at any quality, become fine noise that TAA / FSR 2 resolve
+		vec2 offset = uv + kernel[i].y * step * p_jitter;
 		vec4 color = texture(source_image, offset);
 
 		if (abs(color.a) < 0.001) {
@@ -163,6 +166,11 @@ void main() {
 
 		// Calculate the final step to fetch the surrounding pixels:
 		vec2 step = scale * dir;
+		// tbd: the reach is a share of the screen's height in both passes (in uv the horizontal pass reached
+		// width / height times further: a 16:9 picture's blur was 1.78 times wider than tall)
+		if (!params.vertical) {
+			step.x *= float(params.screen_size.y) / float(params.screen_size.x);
+		}
 		step *= strength;
 		step /= 3.0;
 		// Accumulate the center sample:
@@ -179,8 +187,12 @@ void main() {
 
 		vec3 color = base_color.rgb * divisor;
 
-		do_filter(color, divisor, uv, step, skin);
-		do_filter(color, divisor, uv, -step, skin);
+		// (interleaved gradient noise, moved by the golden ratio each frame)
+		vec2 np = vec2(ssC) + 5.588238 * float(params.frame) + (params.vertical ? 31.7 : 0.0);
+		float n0 = fract(52.9829189 * fract(dot(np, vec2(0.06711056, 0.00583715))));
+		float n1 = fract(n0 + 0.61803399);
+		do_filter(color, divisor, uv, step, skin, mix(0.72, 1.28, n0));
+		do_filter(color, divisor, uv, -step, skin, mix(0.72, 1.28, n1));
 
 		base_color.rgb = color / divisor;
 	}

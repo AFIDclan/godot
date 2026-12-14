@@ -517,7 +517,8 @@ private:
 		float scale;
 
 		float depth_scale;
-		uint32_t pad[3];
+		uint32_t frame; // tbd: the samples' jitter moves each frame (TAA / FSR 2 resolve it)
+		uint32_t pad[2];
 	};
 
 	struct SubSurfaceScattering {
