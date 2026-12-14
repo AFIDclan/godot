@@ -1096,10 +1096,18 @@ float contact_shadow(vec3 p_vertex, vec3 p_normal, vec3 p_light_dir, float p_len
 	// (a surface the light only grazes: the ray runs along it and the depth buffer's steps read as hits, dark speckle
 	// bands. There the tolerance widens, and the trace fades out as the light goes edge-on: such a face is almost
 	// unlit anyway.)
+#ifdef NORMAL_USED
+	// (the surface's own normal, not the normal map's: with the map's, the pores and wrinkles of a skin modulated the
+	// fade below and the start of the ray, and a cheek the lamp grazes drew them as black streaks.)
+	vec3 gn = normalize(normal_interp);
+	p_normal = dot(gn, p_normal) < 0.0 ? -gn : gn;
+#endif
 	float graze = smoothstep(0.0, 0.35, dot(p_normal, p_light_dir));
 	fade *= smoothstep(0.03, 0.3, dot(p_normal, p_light_dir));
 	float tol = (0.003 + dist * 0.0015) * mix(3.0, 1.0, graze);
 	float thick = 0.12 + dist * 0.01;
+	float ramp = 0.006 + dist * 0.003;
+	float occl = 0.0;
 	vec3 step_v = p_light_dir * (p_length / float(CONTACT_SHADOW_STEPS));
 	float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
 	vec3 start = p_vertex + p_normal * tol;
@@ -1118,10 +1126,16 @@ float contact_shadow(vec3 p_vertex, vec3 p_normal, vec3 p_light_dir, float p_len
 		float scene_dist = -(ip[2][2] * d + ip[3][2]) / (ip[2][3] * d + ip[3][3]);
 		float diff = -p.z - scene_dist; // > 0: something stands between the eye and this point of the ray
 		if (diff > tol && diff < thick) {
-			return 1.0 - fade;
+			// (how far behind the occluder the ray passes: a ray that only just dips under a surface it grazes, a fold
+			// of the cheek, is a faint hit, where a binary one drew a ragged black blotch whose edge was the jitter;
+			// a real occluder, the nose over the lip, is centimetres deep and still shadows fully, with a hard edge.)
+			occl = max(occl, smoothstep(tol, tol + ramp, diff));
+			if (occl >= 1.0) {
+				break;
+			}
 		}
 	}
-	return 1.0;
+	return 1.0 - fade * occl;
 }
 #define projection_matrix scene_data.projection_matrix
 #define inv_projection_matrix scene_data.inv_projection_matrix
