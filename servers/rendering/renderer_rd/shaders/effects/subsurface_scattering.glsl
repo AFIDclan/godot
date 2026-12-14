@@ -107,7 +107,15 @@ layout(set = 0, binding = 0) uniform sampler2D source_image;
 layout(rgba16f, set = 1, binding = 0) uniform restrict writeonly image2D dest_image;
 layout(set = 2, binding = 0) uniform sampler2D source_depth;
 
-void do_filter(inout vec3 color_accum, inout vec3 divisor, vec2 uv, vec2 step, bool p_skin, float p_jitter) {
+float linear_depth(vec2 p_uv) {
+	float d = texture(source_depth, p_uv).r * 2.0 - 1.0;
+	if (params.orthogonal) {
+		return -(d * (params.camera_z_far - params.camera_z_near) - (params.camera_z_far + params.camera_z_near)) / 2.0;
+	}
+	return 2.0 * params.camera_z_near * params.camera_z_far / (params.camera_z_far + params.camera_z_near + d * (params.camera_z_far - params.camera_z_near));
+}
+
+void do_filter(inout vec3 color_accum, inout vec3 divisor, vec2 uv, vec2 step, bool p_skin, float p_jitter, float p_depth, float p_reach) {
 	// Accumulate the other samples:
 	for (int i = 1; i < kernel_size; i++) {
 		// Fetch color and depth for current sample:
@@ -127,6 +135,11 @@ void do_filter(inout vec3 color_accum, inout vec3 divisor, vec2 uv, vec2 step, b
 		} else {
 			w = vec3(kernel[i].x);
 		}
+
+		// tbd: light does not scatter across a gap. A sample further from this pixel in depth than the scattering
+		// reaches (the neck behind the chin, a hand before the face) counts for nothing: without this a lit neck
+		// smeared up over the shadowed jaw in front of it
+		w *= 1.0 - smoothstep(0.5 * p_reach, p_reach, abs(linear_depth(offset) - p_depth));
 
 		color_accum += color.rgb * w;
 		divisor += w;
@@ -191,8 +204,9 @@ void main() {
 		vec2 np = vec2(ssC) + 5.588238 * float(params.frame) + (params.vertical ? 31.7 : 0.0);
 		float n0 = fract(52.9829189 * fract(dot(np, vec2(0.06711056, 0.00583715))));
 		float n1 = fract(n0 + 0.61803399);
-		do_filter(color, divisor, uv, step, skin, mix(0.72, 1.28, n0));
-		do_filter(color, divisor, uv, -step, skin, mix(0.72, 1.28, n1));
+		float reach = 0.04 * strength; // metres: skin's red scatters a couple of centimetres at most
+		do_filter(color, divisor, uv, step, skin, mix(0.72, 1.28, n0), depth, reach);
+		do_filter(color, divisor, uv, -step, skin, mix(0.72, 1.28, n1), depth, reach);
 
 		base_color.rgb = color / divisor;
 	}
