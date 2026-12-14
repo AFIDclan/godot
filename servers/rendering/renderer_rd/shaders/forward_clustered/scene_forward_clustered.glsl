@@ -1106,7 +1106,8 @@ float contact_shadow(vec3 p_vertex, vec3 p_normal, vec3 p_light_dir, float p_len
 	fade *= smoothstep(0.03, 0.3, dot(p_normal, p_light_dir));
 	float tol = (0.003 + dist * 0.0015) * mix(3.0, 1.0, graze);
 	float thick = 0.12 + dist * 0.01;
-	float ramp = 0.006 + dist * 0.003;
+	float lo = tol + 0.007 + dist * 0.002;
+	float ramp = 0.011 + dist * 0.003;
 	float occl = 0.0;
 	vec3 step_v = p_light_dir * (p_length / float(CONTACT_SHADOW_STEPS));
 	float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
@@ -1126,10 +1127,10 @@ float contact_shadow(vec3 p_vertex, vec3 p_normal, vec3 p_light_dir, float p_len
 		float scene_dist = -(ip[2][2] * d + ip[3][2]) / (ip[2][3] * d + ip[3][3]);
 		float diff = -p.z - scene_dist; // > 0: something stands between the eye and this point of the ray
 		if (diff > tol && diff < thick) {
-			// (how far behind the occluder the ray passes: a ray that only just dips under a surface it grazes, a fold
-			// of the cheek, is a faint hit, where a binary one drew a ragged black blotch whose edge was the jitter;
-			// a real occluder, the nose over the lip, is centimetres deep and still shadows fully, with a hard edge.)
-			occl = max(occl, smoothstep(tol, tol + ramp, diff));
+			// (how far behind the occluder the ray passes. Under about a centimetre is not counted: at that depth the
+			// trace reads a mesh's own facets, and the crease beside a nostril drew a shadow of triangles; a real
+			// occluder, the nose over the lip, an ear, a jaw, is deeper and shadows fully.)
+			occl = max(occl, smoothstep(lo, lo + ramp, diff));
 			if (occl >= 1.0) {
 				break;
 			}
