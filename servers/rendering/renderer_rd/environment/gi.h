@@ -219,7 +219,10 @@ private:
 	};
 
 	VoxelGILight *voxel_gi_lights = nullptr;
-	uint32_t voxel_gi_max_lights = 32;
+	// tbd: 128 (was 32). A volume lit by more lamps than this injects only the first of them, in whatever order they
+	// were paired: the Noa's corridor volume holds 41 baked lamps and her workshop's 56, so whole stretches got no
+	// bounce at all, different ones from one load to the next. The cost is at injection only (static lamps: once).
+	uint32_t voxel_gi_max_lights = 128;
 	RID voxel_gi_lights_uniform;
 
 	enum {
