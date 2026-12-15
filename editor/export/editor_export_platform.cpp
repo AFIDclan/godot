@@ -34,12 +34,14 @@
 #include "core/config/project_settings.h"
 #include "core/crypto/crypto_core.h"
 #include "core/extension/gdextension.h"
+#include "core/io/compression.h"
 #include "core/io/delta_encoding.h"
 #include "core/io/dir_access.h"
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_pack.h" // PACK_HEADER_MAGIC, PACK_FORMAT_VERSION
 #include "core/io/image.h"
 #include "core/io/image_loader.h"
+#include "core/io/marshalls.h"
 #include "core/io/resource_loader.h"
 #include "core/io/resource_saver.h"
 #include "core/io/resource_uid.h"
@@ -374,21 +376,127 @@ void EditorExportPlatform::_unload_patches() {
 	patch_temp_dirs.clear();
 }
 
-Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const String &p_path, const Vector<uint8_t> &p_data, const Vector<String> &p_enc_in_filters, const Vector<String> &p_enc_ex_filters, const Vector<uint8_t> &p_key, uint64_t p_seed, bool &r_encrypt) {
-	r_encrypt = false;
+bool EditorExportPlatform::_is_encrypted_path(const String &p_path, const Vector<String> &p_enc_in_filters, const Vector<String> &p_enc_ex_filters) {
+	bool encrypt = false;
 	for (int i = 0; i < p_enc_in_filters.size(); ++i) {
 		if (p_path.matchn(p_enc_in_filters[i]) || p_path.trim_prefix("res://").matchn(p_enc_in_filters[i])) {
-			r_encrypt = true;
+			encrypt = true;
 			break;
 		}
 	}
 
 	for (int i = 0; i < p_enc_ex_filters.size(); ++i) {
 		if (p_path.matchn(p_enc_ex_filters[i]) || p_path.trim_prefix("res://").matchn(p_enc_ex_filters[i])) {
-			r_encrypt = false;
+			encrypt = false;
 			break;
 		}
 	}
+	return encrypt;
+}
+
+// Fork (tbd): whether a file may be stored compressed. Not: small files, data already compressed (zlib .binz, audio,
+// video, images kept as files, imported resources the importer compressed: "RSCC"), which would only cost export time.
+bool EditorExportPlatform::_pck_compress_candidate(const String &p_path, const Vector<uint8_t> &p_data) {
+	if (p_data.size() < 4096) {
+		return false;
+	}
+	static const char *raw_exts[] = { "binz", "oggvorbisstr", "ogg", "oga", "mp3", "sample", "wav", "ogv", "png", "jpg", "jpeg", "webp", "zip", "pck", "gz", "zst", nullptr };
+	const String ext = p_path.get_extension().to_lower();
+	for (int i = 0; raw_exts[i]; i++) {
+		if (ext == raw_exts[i]) {
+			return false;
+		}
+	}
+	return memcmp(p_data.ptr(), "RSCC", 4) != 0;
+}
+
+// Fork (tbd): an "RSCC" binary resource (FileAccessCompressed: zstd at the project's level in 4 KiB blocks, as the importer
+// saves scenes and meshes) written again in PACK_ZBLOCKS_SIZE blocks at p_level. Its decompressed bytes, all the loader
+// reads, are the same (checked here before it is used); false where it is not smaller or not that format.
+bool EditorExportPlatform::_recompress_rscc(const Vector<uint8_t> &p_data, int p_level, Vector<uint8_t> &r_out) {
+	const int64_t size = p_data.size();
+	const uint8_t *src = p_data.ptr();
+	if (size < 20 || memcmp(src, "RSCC", 4) != 0 || memcmp(src + size - 4, "RSCC", 4) != 0) {
+		return false;
+	}
+	const Compression::Mode mode = (Compression::Mode)decode_uint32(src + 4);
+	const uint32_t block_size = decode_uint32(src + 8);
+	const uint32_t total = decode_uint32(src + 12);
+	if (block_size == 0 || (mode != Compression::MODE_ZSTD && mode != Compression::MODE_DEFLATE && mode != Compression::MODE_FASTLZ && mode != Compression::MODE_GZIP)) {
+		return false;
+	}
+	const uint32_t count = total / block_size + 1;
+	int64_t at = 16 + 4 * (int64_t)count;
+	if (at > size) {
+		return false;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		at += decode_uint32(src + 16 + 4 * i);
+	}
+	if (at + 4 != size) {
+		return false;
+	}
+
+	// The stream as the loader sees it.
+	Vector<uint8_t> stream;
+	stream.resize(total);
+	at = 16 + 4 * (int64_t)count;
+	for (uint32_t i = 0; i < count; i++) {
+		const uint32_t csize = decode_uint32(src + 16 + 4 * i);
+		const uint32_t len = (i == count - 1) ? total % block_size : block_size;
+		const int64_t r = Compression::decompress(stream.ptrw() + (uint64_t)i * block_size, len, src + at, csize, mode);
+		if (r != len) {
+			return false;
+		}
+		at += csize;
+	}
+
+	const uint32_t new_bs = PACK_ZBLOCKS_SIZE;
+	const uint32_t new_count = total / new_bs + 1; // As FileAccessCompressed counts them (the last may be empty).
+	LocalVector<LocalVector<uint8_t>> blocks;
+	if (!PackedData::zstd_blocks(stream.ptr(), total, new_bs, new_count, p_level, false, blocks)) {
+		return false;
+	}
+	uint64_t out_size = 16 + 4 * (uint64_t)new_count + 4;
+	for (const LocalVector<uint8_t> &b : blocks) {
+		out_size += b.size();
+	}
+	if (out_size >= (uint64_t)size) {
+		return false;
+	}
+
+	// Check: every block decompresses to the stream.
+	{
+		Vector<uint8_t> check;
+		check.resize(new_bs);
+		for (uint32_t i = 0; i < new_count; i++) {
+			const uint32_t len = (i == new_count - 1) ? total % new_bs : new_bs;
+			const int64_t r = Compression::decompress(check.ptrw(), len, blocks[i].ptr(), blocks[i].size(), Compression::MODE_ZSTD);
+			ERR_FAIL_COND_V_MSG(r != len || memcmp(check.ptr(), stream.ptr() + (uint64_t)i * new_bs, len) != 0, false, "RSCC recompression failed its check.");
+		}
+	}
+
+	r_out.resize(out_size);
+	uint8_t *w = r_out.ptrw();
+	memcpy(w, "RSCC", 4);
+	encode_uint32(Compression::MODE_ZSTD, w + 4);
+	encode_uint32(new_bs, w + 8);
+	encode_uint32(total, w + 12);
+	w += 16;
+	for (const LocalVector<uint8_t> &b : blocks) {
+		encode_uint32(b.size(), w);
+		w += 4;
+	}
+	for (const LocalVector<uint8_t> &b : blocks) {
+		memcpy(w, b.ptr(), b.size());
+		w += b.size();
+	}
+	memcpy(w, "RSCC", 4);
+	return true;
+}
+
+Error EditorExportPlatform::_encrypt_and_store_data(Ref<FileAccess> p_fd, const String &p_path, const Vector<uint8_t> &p_data, const Vector<String> &p_enc_in_filters, const Vector<String> &p_enc_ex_filters, const Vector<uint8_t> &p_key, uint64_t p_seed, bool &r_encrypt) {
+	r_encrypt = _is_encrypted_path(p_path, p_enc_in_filters, p_enc_ex_filters);
 
 	Ref<FileAccessEncrypted> fae;
 	Ref<FileAccess> ftmp = p_fd;
@@ -445,14 +553,49 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 	SavedData sd;
 	sd.path_utf8 = simplified_path.trim_prefix("res://").utf8();
 	sd.ofs = (pd->use_sparse_pck) ? 0 : pd->f->get_position();
-	sd.size = p_data.size();
 	sd.delta = p_delta;
-	Error err = _encrypt_and_store_data(ftmp, simplified_path, p_data, p_enc_in_filters, p_enc_ex_filters, p_key, p_seed, sd.encrypted);
+
+	// Fork (tbd): store compressed where it pays (see PackData::compress_level); never with encryption, delta patches or
+	// sparse packs.
+	const Vector<uint8_t> *data = &p_data;
+	Vector<uint8_t> recompressed;
+	Vector<uint8_t> packed;
+	if ((pd->compress_level > 0 || pd->recompress_resources) && !pd->use_sparse_pck && !p_delta && !_is_encrypted_path(simplified_path, p_enc_in_filters, p_enc_ex_filters)) {
+		const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+		String ext = simplified_path.get_extension().to_lower();
+		if (ext.is_empty()) {
+			ext = simplified_path.get_file();
+		}
+		PackData::CompressStat &st = pd->compress_stats[ext];
+		st.files++;
+		st.raw += p_data.size();
+		// Resources at 19 at least: their mesh data is a sixth smaller there than at 12 (textures barely differ, 0.4 %).
+		if (pd->recompress_resources && p_data.size() >= 20 && memcmp(p_data.ptr(), "RSCC", 4) == 0 && _recompress_rscc(p_data, MAX(pd->compress_level, 19), recompressed)) {
+			data = &recompressed;
+			st.compressed++;
+		} else if (pd->compress_level > 0 && _pck_compress_candidate(simplified_path, p_data)) {
+			packed = PackedData::compress_blocks(p_data.ptr(), p_data.size(), pd->compress_level);
+			// Only where it halves the file: a texture that compresses less decompresses at 1.5-2.6 ms per MB more than
+			// it reads raw (warm cache), for little saved; below half, 0.7-2 ms (measured 2026-12-15).
+			if (!packed.is_empty() && packed.size() <= p_data.size() / 2) {
+				data = &packed;
+				sd.compressed = true;
+				st.compressed++;
+			}
+		}
+		st.stored += data->size();
+		pd->compress_usec += OS::get_singleton()->get_ticks_usec() - t0;
+	}
+	// A compressed file's directory size is its size uncompressed (as for an encrypted one, its size decrypted).
+	sd.size = sd.compressed ? p_data.size() : data->size();
+
+	Error err = _encrypt_and_store_data(ftmp, simplified_path, *data, p_enc_in_filters, p_enc_ex_filters, p_key, p_seed, sd.encrypted);
 	if (err != OK) {
 		return err;
 	}
+	ERR_FAIL_COND_V(sd.compressed && sd.encrypted, ERR_BUG);
 	if (!pd->use_sparse_pck) {
-		ERR_FAIL_COND_V(pd->f->get_position() - sd.ofs < (uint64_t)p_data.size(), ERR_FILE_CANT_WRITE);
+		ERR_FAIL_COND_V(pd->f->get_position() - sd.ofs < (uint64_t)data->size(), ERR_FILE_CANT_WRITE);
 	}
 
 	if (!pd->use_sparse_pck) {
@@ -462,10 +605,11 @@ Error EditorExportPlatform::_save_pack_file(const Ref<EditorExportPreset> &p_pre
 		}
 	}
 
-	// Store MD5 of original file.
+	// Store MD5 of original file (fork: of what a reader gets, the file uncompressed; a recompressed resource's new bytes).
 	{
+		const Vector<uint8_t> &md5_of = sd.compressed ? p_data : *data;
 		unsigned char hash[16];
-		CryptoCore::md5(p_data.ptr(), p_data.size(), hash);
+		CryptoCore::md5(md5_of.ptr(), md5_of.size(), hash);
 		sd.md5.resize(16);
 		for (int i = 0; i < 16; i++) {
 			sd.md5.write[i] = hash[i];
@@ -2276,6 +2420,9 @@ bool EditorExportPlatform::_encrypt_and_store_directory(Ref<FileAccess> p_fd, Pa
 		if (p_pack_data.file_ofs[i].delta) {
 			flags |= PACK_FILE_DELTA;
 		}
+		if (p_pack_data.file_ofs[i].compressed) {
+			flags |= PACK_FILE_COMPRESSED;
+		}
 		fhead->store_32(flags);
 	}
 
@@ -2351,8 +2498,27 @@ Error EditorExportPlatform::save_pack(const Ref<EditorExportPreset> &p_preset, b
 	pd.f = f;
 	pd.so_files = p_so_files;
 	pd.path = p_path;
+	// Fork (tbd): binary_format/compress_pck (Windows / Linux / macOS presets).
+	if (bool(p_preset->get("binary_format/compress_pck"))) {
+		pd.compress_level = CLAMP(int(p_preset->get("binary_format/compress_pck_level")), 1, 22);
+		pd.recompress_resources = bool(p_preset->get("binary_format/recompress_resources"));
+	}
 
+	const uint64_t pack_t0 = OS::get_singleton()->get_ticks_usec();
 	Error err = export_project_files(p_preset, p_debug, p_save_func, p_remove_func, &pd, _pack_add_shared_object);
+	if (pd.compress_level > 0 || pd.recompress_resources) {
+		PackData::CompressStat all;
+		for (const KeyValue<String, PackData::CompressStat> &E : pd.compress_stats) {
+			all.files += E.value.files;
+			all.compressed += E.value.compressed;
+			all.raw += E.value.raw;
+			all.stored += E.value.stored;
+			if (E.value.raw >= 1000000) {
+				print_line(vformat("PCK compression: .%s: %d of %d files, %.1f MB -> %.1f MB", E.key, E.value.compressed, E.value.files, E.value.raw / 1e6, E.value.stored / 1e6));
+			}
+		}
+		print_line(vformat("PCK compression (zstd %d%s): %d of %d files, %.1f MB -> %.1f MB; %.1f s of %.1f s packing", pd.compress_level, pd.recompress_resources ? ", resources recompressed" : "", all.compressed, all.files, all.raw / 1e6, all.stored / 1e6, pd.compress_usec / 1e6, (OS::get_singleton()->get_ticks_usec() - pack_t0) / 1e6));
+	}
 
 	if (err != OK) {
 		add_message(EXPORT_MESSAGE_ERROR, TTR("Save PCK"), TTR("Failed to export project files."));

@@ -32,9 +32,13 @@
 
 #include "core/io/file_access_encrypted.h"
 #include "core/io/file_access_patched.h"
+#include "core/io/marshalls.h"
 #include "core/object/script_language.h"
+#include "core/object/worker_thread_pool.h"
 #include "core/os/os.h"
 #include "core/version.h"
+
+#include <zstd.h>
 
 Error PackedData::add_pack(const String &p_path, bool p_replace_files, uint64_t p_offset, const Vector<uint8_t> &p_decryption_key) {
 	for (int i = 0; i < sources.size(); i++) {
@@ -46,7 +50,7 @@ Error PackedData::add_pack(const String &p_path, bool p_replace_files, uint64_t 
 	return ERR_FILE_UNRECOGNIZED;
 }
 
-void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const uint8_t *p_md5, PackSource *p_src, bool p_replace_files, bool p_encrypted, bool p_bundle, bool p_delta, const String &p_salt) {
+void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const uint8_t *p_md5, PackSource *p_src, bool p_replace_files, bool p_encrypted, bool p_bundle, bool p_delta, const String &p_salt, bool p_compressed) {
 	String simplified_path = p_path.simplify_path().trim_prefix("res://");
 	PathMD5 pmd5(simplified_path.md5_buffer());
 
@@ -56,6 +60,7 @@ void PackedData::add_path(const String &p_pkg_path, const String &p_path, uint64
 	pf.encrypted = p_encrypted;
 	pf.bundle = p_bundle;
 	pf.delta = p_delta;
+	pf.compressed = p_compressed;
 	pf.pack = p_pkg_path;
 	pf.salt = p_salt;
 	pf.offset = p_ofs;
@@ -186,6 +191,86 @@ void PackedData::clear() {
 	delta_patches.clear();
 	_free_packed_dirs(root);
 	root = memnew(PackedDir);
+}
+
+// Fork (tbd): see PACK_ZBLOCKS_MAGIC. Blocks are independent zstd frames so a read needs only the blocks it touches.
+struct PackZBlocksJob {
+	const uint8_t *src = nullptr;
+	uint64_t size = 0;
+	uint32_t block_size = PACK_ZBLOCKS_SIZE;
+	int level = 19;
+	bool allow_raw = true;
+	LocalVector<LocalVector<uint8_t>> *out = nullptr;
+
+	void compress(uint32_t p_block, void *p_unused = nullptr) {
+		const uint64_t from = (uint64_t)p_block * block_size;
+		const size_t len = (size_t)MIN((uint64_t)block_size, size - from);
+		LocalVector<uint8_t> &o = (*out)[p_block];
+		o.resize((uint32_t)ZSTD_compressBound(len));
+		const size_t r = ZSTD_compress(o.ptr(), o.size(), src + from, len, level);
+		if (allow_raw && (ZSTD_isError(r) || r >= len)) {
+			// Raw: a block stored at its full size is read as is.
+			o.resize((uint32_t)len);
+			memcpy(o.ptr(), src + from, len);
+		} else if (ZSTD_isError(r)) {
+			o.clear();
+		} else {
+			o.resize((uint32_t)r);
+		}
+	}
+};
+
+bool PackedData::zstd_blocks(const uint8_t *p_data, uint64_t p_size, uint32_t p_block_size, uint32_t p_count, int p_level, bool p_allow_raw, LocalVector<LocalVector<uint8_t>> &r_blocks) {
+	ERR_FAIL_COND_V(p_block_size == 0 || p_count < (p_size + p_block_size - 1) / p_block_size, false);
+	PackZBlocksJob job;
+	job.src = p_data;
+	job.size = p_size;
+	job.block_size = p_block_size;
+	job.level = CLAMP(p_level, 1, ZSTD_maxCLevel());
+	job.allow_raw = p_allow_raw;
+	job.out = &r_blocks;
+	r_blocks.clear();
+	r_blocks.resize(p_count);
+	if (p_count == 1) {
+		job.compress(0);
+	} else if (p_count > 1) {
+		WorkerThreadPool::GroupID g = WorkerThreadPool::get_singleton()->add_template_group_task(&job, &PackZBlocksJob::compress, (void *)nullptr, (int)p_count, -1, false, "PCK zstd blocks");
+		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(g);
+	}
+	for (const LocalVector<uint8_t> &o : r_blocks) {
+		if (!p_allow_raw && o.is_empty()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+Vector<uint8_t> PackedData::compress_blocks(const uint8_t *p_data, uint64_t p_size, int p_level) {
+	const uint64_t count = (p_size + PACK_ZBLOCKS_SIZE - 1) / PACK_ZBLOCKS_SIZE;
+	ERR_FAIL_COND_V(count == 0 || count > UINT32_MAX, Vector<uint8_t>());
+	LocalVector<LocalVector<uint8_t>> blocks;
+	ERR_FAIL_COND_V(!zstd_blocks(p_data, p_size, PACK_ZBLOCKS_SIZE, (uint32_t)count, p_level, true, blocks), Vector<uint8_t>());
+
+	uint64_t total = 12 + 4 * count;
+	for (const LocalVector<uint8_t> &o : blocks) {
+		total += o.size();
+	}
+	Vector<uint8_t> ret;
+	ret.resize(total);
+	uint8_t *w = ret.ptrw();
+	encode_uint32(PACK_ZBLOCKS_MAGIC, w);
+	encode_uint32(PACK_ZBLOCKS_SIZE, w + 4);
+	encode_uint32((uint32_t)count, w + 8);
+	w += 12;
+	for (const LocalVector<uint8_t> &o : blocks) {
+		encode_uint32(o.size(), w);
+		w += 4;
+	}
+	for (const LocalVector<uint8_t> &o : blocks) {
+		memcpy(w, o.ptr(), o.size());
+		w += o.size();
+	}
+	return ret;
 }
 
 PackedData::PackedData() {
@@ -366,7 +451,8 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files, 
 		if (flags & PACK_FILE_REMOVAL) { // The file was removed.
 			PackedData::get_singleton()->remove_path(path);
 		} else {
-			PackedData::get_singleton()->add_path(p_path, path, file_base + ofs, size, md5, this, p_replace_files, (flags & PACK_FILE_ENCRYPTED), sparse_bundle, (flags & PACK_FILE_DELTA), salt);
+			ERR_CONTINUE_MSG((flags & PACK_FILE_COMPRESSED) && (flags & (PACK_FILE_ENCRYPTED | PACK_FILE_DELTA)), vformat("Pack \"%s\": \"%s\" is compressed and encrypted or a delta patch, which is not supported.", p_path, path));
+			PackedData::get_singleton()->add_path(p_path, path, file_base + ofs, size, md5, this, p_replace_files, (flags & PACK_FILE_ENCRYPTED), sparse_bundle, (flags & PACK_FILE_DELTA), salt, (flags & PACK_FILE_COMPRESSED));
 		}
 	}
 
@@ -449,7 +535,9 @@ void FileAccessPack::seek(uint64_t p_position) {
 		eof = false;
 	}
 
-	f->seek(off + p_position);
+	if (!zblocks) {
+		f->seek(off + p_position);
+	}
 	pos = p_position;
 }
 
@@ -483,14 +571,115 @@ uint64_t FileAccessPack::get_buffer(uint8_t *p_dst, uint64_t p_length) const {
 		to_read = (int64_t)pf.size - (int64_t)pos;
 	}
 
+	const uint64_t from = pos;
 	pos += to_read;
 
 	if (to_read <= 0) {
 		return 0;
 	}
+	if (zblocks) {
+		return _z_read(p_dst, from, to_read);
+	}
 	f->get_buffer(p_dst, to_read);
 
 	return to_read;
+}
+
+// Fork (tbd): PACK_FILE_COMPRESSED. f is at the file's data (its header).
+Error FileAccessPack::_z_open() {
+	const uint64_t base = f->get_position();
+	uint8_t head[12];
+	ERR_FAIL_COND_V(f->get_buffer(head, 12) != 12, ERR_FILE_CORRUPT);
+	const uint32_t magic = decode_uint32(head);
+	z_block_size = decode_uint32(head + 4);
+	const uint32_t count = decode_uint32(head + 8);
+	ERR_FAIL_COND_V(magic != PACK_ZBLOCKS_MAGIC || z_block_size == 0 || z_block_size > (64u << 20), ERR_FILE_CORRUPT);
+	ERR_FAIL_COND_V(count != (pf.size + z_block_size - 1) / z_block_size, ERR_FILE_CORRUPT);
+
+	LocalVector<uint8_t> sizes;
+	sizes.resize(count * 4);
+	ERR_FAIL_COND_V(count > 0 && f->get_buffer(sizes.ptr(), sizes.size()) != sizes.size(), ERR_FILE_CORRUPT);
+	z_block_ofs.resize(count + 1);
+	uint64_t at = base + 12 + (uint64_t)count * 4;
+	for (uint32_t i = 0; i < count; i++) {
+		z_block_ofs[i] = at;
+		const uint32_t csize = decode_uint32(sizes.ptr() + i * 4);
+		const uint64_t raw = MIN((uint64_t)z_block_size, pf.size - (uint64_t)i * z_block_size);
+		ERR_FAIL_COND_V(csize == 0 || csize > raw, ERR_FILE_CORRUPT);
+		at += csize;
+	}
+	z_block_ofs[count] = at;
+	z_fpos = f->get_position();
+	zblocks = true;
+	return OK;
+}
+
+bool FileAccessPack::_z_load(uint32_t p_block, uint8_t *p_dst) const {
+	const uint64_t start = z_block_ofs[p_block];
+	const uint64_t csize = z_block_ofs[p_block + 1] - start;
+	const uint64_t raw = MIN((uint64_t)z_block_size, pf.size - (uint64_t)p_block * z_block_size);
+	if (z_fpos != start) {
+		f->seek(start);
+	}
+	z_fpos = UINT64_MAX; // Unknown until the read below succeeds.
+	if (csize == raw) {
+		ERR_FAIL_COND_V_MSG(f->get_buffer(p_dst, raw) != raw, false, vformat("Can't read \"%s\" from pack \"%s\".", path, pf.pack));
+	} else {
+		if (z_comp.size() < csize) {
+			z_comp.resize((uint32_t)csize);
+		}
+		ERR_FAIL_COND_V_MSG(f->get_buffer(z_comp.ptr(), csize) != csize, false, vformat("Can't read \"%s\" from pack \"%s\".", path, pf.pack));
+		if (!z_dctx) {
+			z_dctx = ZSTD_createDCtx();
+			ERR_FAIL_NULL_V(z_dctx, false);
+		}
+		const size_t r = ZSTD_decompressDCtx(z_dctx, p_dst, raw, z_comp.ptr(), csize);
+		ERR_FAIL_COND_V_MSG(ZSTD_isError(r) || r != raw, false, vformat("Compressed \"%s\" in pack \"%s\" is corrupt.", path, pf.pack));
+	}
+	z_fpos = start + csize;
+	return true;
+}
+
+uint64_t FileAccessPack::_z_read(uint8_t *p_dst, uint64_t p_from, uint64_t p_length) const {
+	uint64_t done = 0;
+	while (done < p_length) {
+		const uint64_t at = p_from + done;
+		const uint32_t block = at / z_block_size;
+		const uint64_t block_start = (uint64_t)block * z_block_size;
+		const uint64_t raw = MIN((uint64_t)z_block_size, pf.size - block_start);
+		const uint64_t in_block = at - block_start;
+		const uint64_t n = MIN(p_length - done, raw - in_block);
+		if ((int64_t)block != z_cached && in_block == 0 && n == raw) {
+			// The whole block: straight into the caller's buffer.
+			if (!_z_load(block, p_dst + done)) {
+				return done;
+			}
+		} else {
+			if ((int64_t)block != z_cached) {
+				if (z_cache.size() < z_block_size) {
+					z_cache.resize(z_block_size);
+				}
+				z_cached = -1;
+				if (!_z_load(block, z_cache.ptr())) {
+					return done;
+				}
+				z_cached = block;
+			}
+			memcpy(p_dst + done, z_cache.ptr() + in_block, n);
+		}
+		done += n;
+	}
+	return done;
+}
+
+void FileAccessPack::_z_free() {
+	if (z_dctx) {
+		ZSTD_freeDCtx(z_dctx);
+		z_dctx = nullptr;
+	}
+	z_cache.reset();
+	z_comp.reset();
+	z_cached = -1;
 }
 
 void FileAccessPack::set_big_endian(bool p_big_endian) {
@@ -521,6 +710,11 @@ bool FileAccessPack::file_exists(const String &p_name) {
 
 void FileAccessPack::close() {
 	f = Ref<FileAccess>();
+	_z_free();
+}
+
+FileAccessPack::~FileAccessPack() {
+	_z_free();
 }
 
 FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFile &p_file, const Vector<uint8_t> &p_decryption_key) {
@@ -576,6 +770,13 @@ FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFil
 		ERR_FAIL_COND_MSG(err != OK, vformat(R"(Can't open encrypted pack-referenced file "%s" from pack "%s" due to error "%s".)", p_path, pf.pack, error_names[err]));
 		f = fae;
 		off = 0;
+	}
+	if (pf.compressed && f.is_valid()) {
+		Error err = _z_open();
+		if (err != OK) {
+			f = Ref<FileAccess>();
+			ERR_FAIL_MSG(vformat(R"(Can't open compressed pack-referenced file "%s" from pack "%s": its block table is corrupt.)", p_path, pf.pack));
+		}
 	}
 	pos = 0;
 	eof = false;

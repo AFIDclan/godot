@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/os/process_id.h"
+#include "core/templates/hash_map.h"
 #include "editor/export/editor_export_preset.h"
 
 class DirAccess;
@@ -86,6 +87,7 @@ public:
 		bool encrypted = false;
 		bool removal = false;
 		bool delta = false;
+		bool compressed = false; // Fork (tbd): PACK_FILE_COMPRESSED.
 		Vector<uint8_t> md5;
 		CharString path_utf8;
 
@@ -102,7 +104,25 @@ public:
 		EditorProgress *ep = nullptr;
 		Vector<SharedObject> *so_files = nullptr;
 		bool use_sparse_pck = false;
+
+		// Fork (tbd): files stored compressed (binary_format/compress_pck, zstd at compress_level; 0 is off) and binary
+		// resources the importer compressed in small blocks compressed again in big ones (binary_format/recompress_resources).
+		int compress_level = 0;
+		bool recompress_resources = false;
+		struct CompressStat {
+			int files = 0;
+			int compressed = 0;
+			uint64_t raw = 0;
+			uint64_t stored = 0;
+		};
+		HashMap<String, CompressStat> compress_stats;
+		uint64_t compress_usec = 0;
 	};
+
+	// Fork (tbd): see PackData::compress_level.
+	static bool _pck_compress_candidate(const String &p_path, const Vector<uint8_t> &p_data);
+	static bool _recompress_rscc(const Vector<uint8_t> &p_data, int p_level, Vector<uint8_t> &r_out);
+	static bool _is_encrypted_path(const String &p_path, const Vector<String> &p_enc_in_filters, const Vector<String> &p_enc_ex_filters);
 
 	static bool _store_header(Ref<FileAccess> p_fd, bool p_enc, bool p_sparse, uint64_t &r_file_base_ofs, uint64_t &r_dir_base_ofs, const String &p_salt);
 	static bool _encrypt_and_store_directory(Ref<FileAccess> p_fd, PackData &p_pack_data, const Vector<uint8_t> &p_key, uint64_t p_seed, uint64_t p_file_base);

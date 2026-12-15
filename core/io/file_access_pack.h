@@ -36,6 +36,7 @@
 #include "core/string/print_string.h"
 #include "core/templates/hash_set.h"
 #include "core/templates/list.h"
+#include "core/templates/local_vector.h"
 
 // Godot's packed file magic header ("GDPC" in ASCII).
 #define PACK_HEADER_MAGIC 0x43504447
@@ -57,7 +58,17 @@ enum PackFileFlags {
 	PACK_FILE_ENCRYPTED = 1 << 0,
 	PACK_FILE_REMOVAL = 1 << 1,
 	PACK_FILE_DELTA = 1 << 2,
+	// Fork (tbd): stored block-compressed with zstd (PackedData::compress_blocks); the directory's size is the size
+	// uncompressed, which is what a reader sees. Kept clear of upstream's low bits.
+	PACK_FILE_COMPRESSED = 1 << 16,
 };
+
+// Fork (tbd): a PACK_FILE_COMPRESSED file's data: magic, block size, block count, the stored size of every block, the
+// blocks. A block stored at its full size is raw (it did not compress), any other is one zstd frame.
+#define PACK_ZBLOCKS_MAGIC 0x5A4B4350 // "PCKZ"
+#define PACK_ZBLOCKS_SIZE (256 * 1024)
+
+struct ZSTD_DCtx_s;
 
 class PackSource;
 
@@ -76,6 +87,7 @@ public:
 		bool encrypted;
 		bool bundle;
 		bool delta;
+		bool compressed = false; // Fork (tbd): PACK_FILE_COMPRESSED.
 		String salt;
 	};
 
@@ -131,7 +143,7 @@ private:
 
 public:
 	void add_pack_source(PackSource *p_source);
-	void add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const uint8_t *p_md5, PackSource *p_src, bool p_replace_files, bool p_encrypted = false, bool p_bundle = false, bool p_delta = false, const String &p_salt = String()); // for PackSource
+	void add_path(const String &p_pkg_path, const String &p_path, uint64_t p_ofs, uint64_t p_size, const uint8_t *p_md5, PackSource *p_src, bool p_replace_files, bool p_encrypted = false, bool p_bundle = false, bool p_delta = false, const String &p_salt = String(), bool p_compressed = false); // for PackSource
 	void remove_path(const String &p_path);
 	uint8_t *get_file_hash(const String &p_path);
 	Vector<PackedFile> get_delta_patches(const String &p_path) const;
@@ -142,6 +154,11 @@ public:
 	_FORCE_INLINE_ bool is_disabled() const { return disabled; }
 
 	static PackedData *get_singleton() { return singleton; }
+	// Fork (tbd): the stored form of a PACK_FILE_COMPRESSED file (zstd at p_level, blocks compressed in parallel).
+	static Vector<uint8_t> compress_blocks(const uint8_t *p_data, uint64_t p_size, int p_level);
+	// Fork (tbd): p_data cut in p_count blocks of p_block_size (the last shorter, possibly empty), each one zstd frame at
+	// p_level (or, with p_allow_raw, the block itself where that is no bigger), compressed in parallel.
+	static bool zstd_blocks(const uint8_t *p_data, uint64_t p_size, uint32_t p_block_size, uint32_t p_count, int p_level, bool p_allow_raw, LocalVector<LocalVector<uint8_t>> &r_blocks);
 	Error add_pack(const String &p_path, bool p_replace_files, uint64_t p_offset, const Vector<uint8_t> &p_decryption_key = Vector<uint8_t>());
 
 	void clear();
@@ -189,6 +206,21 @@ class FileAccessPack : public FileAccess {
 	uint64_t off;
 
 	Ref<FileAccess> f;
+
+	// Fork (tbd): a PACK_FILE_COMPRESSED file is read block by block; the last block read part-way is kept.
+	bool zblocks = false;
+	uint32_t z_block_size = 0;
+	LocalVector<uint64_t> z_block_ofs; // Block i is stored at [z_block_ofs[i], z_block_ofs[i + 1]) in f.
+	mutable LocalVector<uint8_t> z_cache;
+	mutable LocalVector<uint8_t> z_comp;
+	mutable int64_t z_cached = -1;
+	mutable uint64_t z_fpos = UINT64_MAX; // Where f's cursor is.
+	mutable ZSTD_DCtx_s *z_dctx = nullptr;
+	Error _z_open();
+	bool _z_load(uint32_t p_block, uint8_t *p_dst) const;
+	uint64_t _z_read(uint8_t *p_dst, uint64_t p_from, uint64_t p_length) const;
+	void _z_free();
+
 	virtual Error open_internal(const String &p_path, int p_mode_flags) override;
 	virtual uint64_t _get_modified_time(const String &p_file) override { return 0; }
 	virtual uint64_t _get_access_time(const String &p_file) override { return 0; }
@@ -229,6 +261,7 @@ public:
 	virtual void close() override;
 
 	FileAccessPack(const String &p_path, const PackedData::PackedFile &p_file, const Vector<uint8_t> &p_decryption_key = Vector<uint8_t>());
+	~FileAccessPack();
 };
 
 int64_t PackedData::get_size(const String &p_path) {
