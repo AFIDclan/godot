@@ -1205,7 +1205,10 @@ void light_process_area(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	vec3 albedo_highp = vec3(albedo);
 	float alpha_highp = float(alpha);
 	vec3 normal_highp = vec3(normal);
-	vec3 light_highp = (light_center - vertex) / light_length;
+	// tbd: the direction to the rectangle's centre, unit length (it was divided by light_length, the distance to the
+	// rectangle's nearest point: longer than 1 everywhere off the centre's axis, so a light()'s dot products with LIGHT
+	// overshot; an eye's catchlight test passed over a wide blob)
+	vec3 light_highp = normalize(vec3(light_center) - vertex);
 	vec3 view_highp = vec3(eye_vec);
 	float specular_amount_highp = float(area_lights.data[idx].specular_amount);
 	vec3 light_color_highp = vec3(color);
