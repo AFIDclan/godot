@@ -50,7 +50,7 @@ layout(push_constant, std430) uniform Params {
 	uint blend_shape_count;
 	bool normalized_blend_shapes;
 	uint normal_tangent_stride;
-	uint pad1;
+	bool sparse_blend_shapes;
 
 	vec2 skeleton_transform_x;
 	vec2 skeleton_transform_y;
@@ -215,19 +215,46 @@ void main() {
 		for (uint i = 0; i < params.blend_shape_count; i++) {
 			float w = blend_shape_weights.data[i];
 			if (abs(w) > 0.0001) {
-				uint base_offset = params.vertex_count * i * (params.vertex_stride + params.normal_tangent_stride) + index * params.vertex_stride;
+				if (params.sparse_blend_shapes) {
+					// Sparse keys (MeshStorage::_blend_shapes_make_sparse): the key's words of this vertex's block of 32
+					// (a warp), or none where the key is the base mesh bit for bit (its own values then: the dense sum).
+					uint block = (1u + (i * src_blend_shapes.data[0] + (index >> 5u)) * 2u);
+					uint at_vertex = src_blend_shapes.data[block];
+					uint at_normal = src_blend_shapes.data[block + 1u];
+					uint lane = index & 31u;
 
-				blend_vertex += uintBitsToFloat(uvec3(src_blend_shapes.data[base_offset + 0], src_blend_shapes.data[base_offset + 1], src_blend_shapes.data[base_offset + 2])) * w;
+					if (at_vertex != 0xFFFFFFFFu) {
+						uint o = at_vertex + lane * 3u;
+						blend_vertex += uintBitsToFloat(uvec3(src_blend_shapes.data[o + 0], src_blend_shapes.data[o + 1], src_blend_shapes.data[o + 2])) * w;
+					} else {
+						blend_vertex += vertex * w;
+					}
 
-				uint base_normal = params.vertex_count * i * (params.vertex_stride + params.normal_tangent_stride) + params.vertex_count * params.vertex_stride + index * params.normal_tangent_stride;
+					uint base_normal = at_normal + lane * params.normal_tangent_stride;
 
-				if (params.has_normal) {
-					blend_normal += decode_uint_oct_to_norm(src_blend_shapes.data[base_normal]) * w;
-					base_normal++;
-				}
+					if (params.has_normal) {
+						blend_normal += (at_normal != 0xFFFFFFFFu ? decode_uint_oct_to_norm(src_blend_shapes.data[base_normal]) : normal) * w;
+						base_normal++;
+					}
 
-				if (params.has_tangent) {
-					blend_tangent += decode_uint_oct_to_tang(src_blend_shapes.data[base_normal]).rgb * w;
+					if (params.has_tangent) {
+						blend_tangent += (at_normal != 0xFFFFFFFFu ? decode_uint_oct_to_tang(src_blend_shapes.data[base_normal]).rgb : tangent.rgb) * w;
+					}
+				} else {
+					uint base_offset = params.vertex_count * i * (params.vertex_stride + params.normal_tangent_stride) + index * params.vertex_stride;
+
+					blend_vertex += uintBitsToFloat(uvec3(src_blend_shapes.data[base_offset + 0], src_blend_shapes.data[base_offset + 1], src_blend_shapes.data[base_offset + 2])) * w;
+
+					uint base_normal = params.vertex_count * i * (params.vertex_stride + params.normal_tangent_stride) + params.vertex_count * params.vertex_stride + index * params.normal_tangent_stride;
+
+					if (params.has_normal) {
+						blend_normal += decode_uint_oct_to_norm(src_blend_shapes.data[base_normal]) * w;
+						base_normal++;
+					}
+
+					if (params.has_tangent) {
+						blend_tangent += decode_uint_oct_to_tang(src_blend_shapes.data[base_normal]).rgb * w;
+					}
 				}
 
 				blend_total += w;

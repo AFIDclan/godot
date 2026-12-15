@@ -30,6 +30,7 @@
 
 #include "mesh_storage.h"
 
+#include "core/os/os.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -449,47 +450,23 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	s->uv_scale = new_surface.uv_scale;
 
 	if (mesh->blend_shape_count > 0) {
-		s->blend_shape_buffer = RD::get_singleton()->storage_buffer_create(new_surface.blend_shape_data.size(), new_surface.blend_shape_data);
-		s->blend_shape_buffer_size = new_surface.blend_shape_data.size();
+		// 3D, uncompressed (the layout the skeleton shader blends): kept sparse when that is clearly smaller.
+		const bool has_normal = new_surface.format & RSE::ARRAY_FORMAT_NORMAL;
+		const bool has_tangent = new_surface.format & RSE::ARRAY_FORMAT_TANGENT;
+		const uint64_t dense_size = uint64_t(new_surface.vertex_count) * (3 + (has_normal ? 1 : 0) + (has_tangent ? 1 : 0)) * 4 * mesh->blend_shape_count;
+		Vector<uint8_t> sparse;
+		if ((new_surface.format & RSE::ARRAY_FORMAT_VERTEX) && !(new_surface.format & (RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES)) && new_surface.vertex_count > 0 && uint64_t(new_surface.blend_shape_data.size()) == dense_size && uint64_t(new_surface.vertex_data.size()) * mesh->blend_shape_count == dense_size) {
+			const uint64_t t0 = OS::get_singleton()->get_ticks_usec();
+			s->blend_shape_sparse = _blend_shapes_make_sparse((const uint32_t *)new_surface.vertex_data.ptr(), (const uint32_t *)new_surface.blend_shape_data.ptr(), new_surface.vertex_count, mesh->blend_shape_count, has_normal, has_tangent, sparse);
+			print_verbose(vformat("Blend shapes of %d vertices x %d keys %s, %d -> %d bytes in %d us.", new_surface.vertex_count, mesh->blend_shape_count, s->blend_shape_sparse ? "sparse" : "dense", new_surface.blend_shape_data.size(), s->blend_shape_sparse ? sparse.size() : new_surface.blend_shape_data.size(), OS::get_singleton()->get_ticks_usec() - t0));
+		}
+		const Vector<uint8_t> &data = s->blend_shape_sparse ? sparse : new_surface.blend_shape_data;
+		s->blend_shape_buffer = RD::get_singleton()->storage_buffer_create(data.size(), data);
+		s->blend_shape_buffer_size = data.size();
 	}
 
 	if (use_as_storage) {
-		Vector<RD::Uniform> uniforms;
-		{
-			RD::Uniform u;
-			u.binding = 0;
-			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-			if (s->vertex_buffer.is_valid()) {
-				u.append_id(s->vertex_buffer);
-			} else {
-				u.append_id(default_rd_storage_buffer);
-			}
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 1;
-			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-			if (s->skin_buffer.is_valid()) {
-				u.append_id(s->skin_buffer);
-			} else {
-				u.append_id(default_rd_storage_buffer);
-			}
-			uniforms.push_back(u);
-		}
-		{
-			RD::Uniform u;
-			u.binding = 2;
-			u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
-			if (s->blend_shape_buffer.is_valid()) {
-				u.append_id(s->blend_shape_buffer);
-			} else {
-				u.append_id(default_rd_storage_buffer);
-			}
-			uniforms.push_back(u);
-		}
-
-		s->uniform_set = RD::get_singleton()->uniform_set_create(uniforms, skeleton_shader.version_shader[0], SkeletonShader::UNIFORM_SET_SURFACE);
+		_mesh_surface_create_skeleton_uniform_set(s);
 	}
 
 	if (mesh->surface_count == 0) {
@@ -518,6 +495,173 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	}
 
 	mesh->material_cache.clear();
+}
+
+void MeshStorage::_mesh_surface_create_skeleton_uniform_set(Mesh::Surface *s) {
+	Vector<RD::Uniform> uniforms;
+	{
+		RD::Uniform u;
+		u.binding = 0;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		if (s->vertex_buffer.is_valid()) {
+			u.append_id(s->vertex_buffer);
+		} else {
+			u.append_id(default_rd_storage_buffer);
+		}
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 1;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		if (s->skin_buffer.is_valid()) {
+			u.append_id(s->skin_buffer);
+		} else {
+			u.append_id(default_rd_storage_buffer);
+		}
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 2;
+		u.uniform_type = RD::UNIFORM_TYPE_STORAGE_BUFFER;
+		if (s->blend_shape_buffer.is_valid()) {
+			u.append_id(s->blend_shape_buffer);
+		} else {
+			u.append_id(default_rd_storage_buffer);
+		}
+		uniforms.push_back(u);
+	}
+
+	s->uniform_set = RD::get_singleton()->uniform_set_create(uniforms, skeleton_shader.version_shader[0], SkeletonShader::UNIFORM_SET_SURFACE);
+}
+
+/* Sparse blend shapes.
+ * The dense store (what a surface is given and what mesh_get_surface returns) holds every vertex of every key: per key,
+ * vertex_count positions (3 words) then vertex_count normal / tangent words (octahedral), the base mesh's layout. Most
+ * of it repeats the base mesh: a head's keys each move a quarter of its vertices. The sparse store keeps a key only in
+ * the blocks of BLEND_BLOCK vertices where it differs from the base (word for word), positions and normal / tangent
+ * words apart:
+ *   word 0: the blocks a key (block_count);
+ *   words 1 + (k * block_count + b) * 2 + {0, 1}: where key k's positions / normal-tangent words of block b start, or
+ *   BLEND_BLOCK_NONE where they are the base mesh's;
+ *   then the stored blocks: BLEND_BLOCK vertices of the key's own words each (the last block padded with zeros).
+ * The skeleton shader runs the dense pass as it is, reading a block the key leaves alone from the base mesh, which is
+ * what the dense store holds there bit for bit: the same deformation, bit for bit. A warp is a block, so it reads a
+ * key's block together (coalesced) or skips it on one uniform read. */
+
+bool MeshStorage::_blend_shapes_make_sparse(const uint32_t *p_vertex, const uint32_t *p_dense, uint32_t p_vertex_count, uint32_t p_key_count, bool p_has_normal, bool p_has_tangent, Vector<uint8_t> &r_sparse) {
+	const uint32_t vc = p_vertex_count;
+	const uint32_t nts = (p_has_normal ? 1 : 0) + (p_has_tangent ? 1 : 0);
+	const uint64_t key_words = uint64_t(vc) * (3 + nts);
+	const uint32_t blocks = (vc + BLEND_BLOCK - 1) / BLEND_BLOCK;
+	const uint32_t *base_p = p_vertex;
+	const uint32_t *base_nt = p_vertex + uint64_t(vc) * 3;
+
+	// Which blocks each key changes (bit 0 positions, bit 1 normal / tangent words).
+	LocalVector<uint8_t> changed;
+	changed.resize(uint64_t(p_key_count) * blocks);
+	uint64_t stored_p = 0;
+	uint64_t stored_nt = 0;
+	for (uint32_t k = 0; k < p_key_count; k++) {
+		const uint32_t *P = p_dense + k * key_words;
+		const uint32_t *NT = P + uint64_t(vc) * 3;
+		for (uint32_t b = 0; b < blocks; b++) {
+			const uint32_t v0 = b * BLEND_BLOCK;
+			const uint32_t n = MIN(BLEND_BLOCK, vc - v0);
+			uint8_t f = 0;
+			if (memcmp(P + uint64_t(v0) * 3, base_p + uint64_t(v0) * 3, sizeof(uint32_t) * n * 3) != 0) {
+				f |= 1;
+				stored_p++;
+			}
+			if (nts && memcmp(NT + uint64_t(v0) * nts, base_nt + uint64_t(v0) * nts, sizeof(uint32_t) * n * nts) != 0) {
+				f |= 2;
+				stored_nt++;
+			}
+			changed[uint64_t(k) * blocks + b] = f;
+		}
+	}
+	const uint64_t table_words = 1 + uint64_t(p_key_count) * blocks * 2;
+	const uint64_t total = table_words + (stored_p * 3 + stored_nt * nts) * BLEND_BLOCK;
+	// Kept dense unless clearly smaller (relative keys, which are offsets, never are).
+	if (total * 4 > key_words * p_key_count * 3 || total > UINT32_MAX) {
+		return false;
+	}
+
+	r_sparse.resize(total * 4);
+	uint32_t *out = (uint32_t *)r_sparse.ptrw();
+	memset(out, 0, total * 4);
+	out[0] = blocks;
+	uint64_t at = table_words;
+	for (uint32_t k = 0; k < p_key_count; k++) {
+		const uint32_t *P = p_dense + k * key_words;
+		const uint32_t *NT = P + uint64_t(vc) * 3;
+		for (uint32_t b = 0; b < blocks; b++) {
+			const uint32_t v0 = b * BLEND_BLOCK;
+			const uint32_t n = MIN(BLEND_BLOCK, vc - v0);
+			const uint8_t f = changed[uint64_t(k) * blocks + b];
+			uint32_t *t = out + 1 + (uint64_t(k) * blocks + b) * 2;
+			t[0] = BLEND_BLOCK_NONE;
+			t[1] = BLEND_BLOCK_NONE;
+			if (f & 1) {
+				t[0] = at;
+				memcpy(out + at, P + uint64_t(v0) * 3, sizeof(uint32_t) * n * 3);
+				at += BLEND_BLOCK * 3;
+			}
+			if (f & 2) {
+				t[1] = at;
+				memcpy(out + at, NT + uint64_t(v0) * nts, sizeof(uint32_t) * n * nts);
+				at += BLEND_BLOCK * nts;
+			}
+		}
+	}
+	return true;
+}
+
+void MeshStorage::_blend_shapes_sparse_to_dense(const uint32_t *p_vertex, const uint32_t *p_sparse, uint32_t p_vertex_count, uint32_t p_key_count, bool p_has_normal, bool p_has_tangent, uint32_t *r_dense) {
+	const uint32_t vc = p_vertex_count;
+	const uint32_t nts = (p_has_normal ? 1 : 0) + (p_has_tangent ? 1 : 0);
+	const uint64_t key_words = uint64_t(vc) * (3 + nts);
+	const uint32_t blocks = p_sparse[0];
+	ERR_FAIL_COND(blocks != (vc + BLEND_BLOCK - 1) / BLEND_BLOCK);
+	for (uint32_t k = 0; k < p_key_count; k++) {
+		uint32_t *P = r_dense + k * key_words;
+		uint32_t *NT = P + uint64_t(vc) * 3;
+		memcpy(P, p_vertex, sizeof(uint32_t) * key_words);
+		for (uint32_t b = 0; b < blocks; b++) {
+			const uint32_t v0 = b * BLEND_BLOCK;
+			const uint32_t n = MIN(BLEND_BLOCK, vc - v0);
+			const uint32_t *t = p_sparse + 1 + (uint64_t(k) * blocks + b) * 2;
+			if (t[0] != BLEND_BLOCK_NONE) {
+				memcpy(P + uint64_t(v0) * 3, p_sparse + t[0], sizeof(uint32_t) * n * 3);
+			}
+			if (t[1] != BLEND_BLOCK_NONE) {
+				memcpy(NT + uint64_t(v0) * nts, p_sparse + t[1], sizeof(uint32_t) * n * nts);
+			}
+		}
+	}
+}
+
+void MeshStorage::_mesh_surface_blend_shapes_make_dense(Mesh *p_mesh, Mesh::Surface *s) {
+	if (!s->blend_shape_sparse) {
+		return;
+	}
+	const bool has_normal = s->format & RSE::ARRAY_FORMAT_NORMAL;
+	const bool has_tangent = s->format & RSE::ARRAY_FORMAT_TANGENT;
+	const Vector<uint8_t> vertex = RD::get_singleton()->buffer_get_data(s->vertex_buffer);
+	const Vector<uint8_t> sparse = RD::get_singleton()->buffer_get_data(s->blend_shape_buffer);
+	Vector<uint8_t> dense;
+	dense.resize(uint64_t(s->vertex_count) * (3 + (has_normal ? 1 : 0) + (has_tangent ? 1 : 0)) * 4 * p_mesh->blend_shape_count);
+	_blend_shapes_sparse_to_dense((const uint32_t *)vertex.ptr(), (const uint32_t *)sparse.ptr(), s->vertex_count, p_mesh->blend_shape_count, has_normal, has_tangent, (uint32_t *)dense.ptrw());
+
+	if (s->uniform_set.is_valid() && RD::get_singleton()->uniform_set_is_valid(s->uniform_set)) {
+		RD::get_singleton()->free_rid(s->uniform_set);
+	}
+	RD::get_singleton()->free_rid(s->blend_shape_buffer);
+	s->blend_shape_buffer = RD::get_singleton()->storage_buffer_create(dense.size(), dense);
+	s->blend_shape_buffer_size = dense.size();
+	s->blend_shape_sparse = false;
+	_mesh_surface_create_skeleton_uniform_set(s);
 }
 
 void MeshStorage::_mesh_surface_clear(Mesh *p_mesh, int p_surface) {
@@ -580,6 +724,9 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	ERR_FAIL_NULL(mesh);
 	ERR_FAIL_UNSIGNED_INDEX((uint32_t)p_surface, mesh->surface_count);
 	ERR_FAIL_COND(mesh->surfaces[p_surface]->vertex_buffer.is_null());
+
+	// Sparse keys hold only what differs from the base: dense again first, so the keys keep their own values.
+	_mesh_surface_blend_shapes_make_dense(mesh, mesh->surfaces[p_surface]);
 
 	uint64_t data_size = p_data.size();
 	const uint8_t *r = p_data.ptr();
@@ -686,7 +833,15 @@ RenderingServerTypes::SurfaceData MeshStorage::mesh_get_surface(RID p_mesh, int 
 	sd.mesh_to_skeleton_xform = s.mesh_to_skeleton_xform;
 
 	if (s.blend_shape_buffer.is_valid()) {
-		sd.blend_shape_data = RD::get_singleton()->buffer_get_data(s.blend_shape_buffer);
+		if (s.blend_shape_sparse) {
+			const bool has_normal = s.format & RSE::ARRAY_FORMAT_NORMAL;
+			const bool has_tangent = s.format & RSE::ARRAY_FORMAT_TANGENT;
+			const Vector<uint8_t> sparse = RD::get_singleton()->buffer_get_data(s.blend_shape_buffer);
+			sd.blend_shape_data.resize(uint64_t(s.vertex_count) * (3 + (has_normal ? 1 : 0) + (has_tangent ? 1 : 0)) * 4 * mesh->blend_shape_count);
+			_blend_shapes_sparse_to_dense((const uint32_t *)sd.vertex_data.ptr(), (const uint32_t *)sparse.ptr(), s.vertex_count, mesh->blend_shape_count, has_normal, has_tangent, (uint32_t *)sd.blend_shape_data.ptrw());
+		} else {
+			sd.blend_shape_data = RD::get_singleton()->buffer_get_data(s.blend_shape_buffer);
+		}
 	}
 
 	return sd;
@@ -1251,7 +1406,7 @@ void MeshStorage::update_mesh_instances() {
 
 			push_constant.blend_shape_count = mi->mesh->blend_shape_count;
 			push_constant.normalized_blend_shapes = mi->mesh->blend_shape_mode == RSE::BLEND_SHAPE_MODE_NORMALIZED;
-			push_constant.pad1 = 0;
+			push_constant.sparse_blend_shapes = mi->mesh->surfaces[i]->blend_shape_sparse;
 
 			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SkeletonShader::PushConstant));
 

@@ -139,6 +139,8 @@ private:
 
 			RID blend_shape_buffer;
 			uint32_t blend_shape_buffer_size = 0;
+			// The blend shapes kept sparse (each key only in the blocks of vertices it changes; see _blend_shapes_make_sparse).
+			bool blend_shape_sparse = false;
 
 			RID material;
 
@@ -214,6 +216,18 @@ private:
 	RD::VertexFormatID _mesh_surface_generate_vertex_format(uint64_t p_surface_format, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated, uint32_t &r_position_stride);
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, MeshInstance::Surface *mis = nullptr, uint32_t p_current_buffer = 0, uint32_t p_previous_buffer = 0);
 	void _mesh_surface_clear(Mesh *p_mesh, int p_surface);
+	void _mesh_surface_create_skeleton_uniform_set(Mesh::Surface *s);
+	void _mesh_surface_blend_shapes_make_dense(Mesh *p_mesh, Mesh::Surface *s);
+
+	// Sparse blend shapes: a surface's keys kept only in the blocks of vertices each one changes (heads: about 0.43 of the
+	// dense size), the same deformation bit for bit. Made once when the surface is added; dense again on read back
+	// (mesh_get_surface) bit for bit.
+	enum : uint32_t {
+		BLEND_BLOCK = 32, // vertices a block (a warp: skeleton.glsl reads a key's block or skips it together)
+		BLEND_BLOCK_NONE = 0xFFFFFFFF, // a block the key leaves as the base mesh has it
+	};
+	static bool _blend_shapes_make_sparse(const uint32_t *p_vertex, const uint32_t *p_dense, uint32_t p_vertex_count, uint32_t p_key_count, bool p_has_normal, bool p_has_tangent, Vector<uint8_t> &r_sparse);
+	static void _blend_shapes_sparse_to_dense(const uint32_t *p_vertex, const uint32_t *p_sparse, uint32_t p_vertex_count, uint32_t p_key_count, bool p_has_normal, bool p_has_tangent, uint32_t *r_dense);
 
 	void _mesh_instance_clear(MeshInstance *mi);
 	void _mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint32_t p_surface);
@@ -299,7 +313,7 @@ private:
 			uint32_t blend_shape_count;
 			uint32_t normalized_blend_shapes;
 			uint32_t normal_tangent_stride;
-			uint32_t pad1;
+			uint32_t sparse_blend_shapes;
 			float skeleton_transform_x[2];
 			float skeleton_transform_y[2];
 
