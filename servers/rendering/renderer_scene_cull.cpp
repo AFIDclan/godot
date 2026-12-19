@@ -312,13 +312,13 @@ void RendererSceneCull::_instance_unpair(Instance *p_A, Instance *p_B) {
 		InstanceLightData *light = static_cast<InstanceLightData *>(B->base_data);
 		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(A->base_data);
 
-		if (!(light->cull_mask & A->layer_mask)) {
-			// Early return if the object's layer mask doesn't match the light's cull mask.
-			return;
+		// tbd: unpaired by what was paired, not by testing the masks again: they may have changed since (a
+		// geometry's layers, which Forward+ used not to unpair for), and a pair left behind kept a freed light in
+		// geom->lights (written to by make_shadow_dirty: a crash) or a freed geometry in light->geometries.
+		if (!light->geometries.erase(A)) {
+			return; // Never paired: the object's layer mask didn't match the light's cull mask.
 		}
-
 		geom->lights.erase(B);
-		light->geometries.erase(A);
 
 		if (geom->can_cast_shadows) {
 			light->make_shadow_dirty();
@@ -371,13 +371,11 @@ void RendererSceneCull::_instance_unpair(Instance *p_A, Instance *p_B) {
 		InstanceDecalData *decal = static_cast<InstanceDecalData *>(B->base_data);
 		InstanceGeometryData *geom = static_cast<InstanceGeometryData *>(A->base_data);
 
-		if (!(decal->cull_mask & A->layer_mask)) {
-			// Early return if the object's layer mask doesn't match the decal's cull mask.
-			return;
+		// tbd: unpaired by what was paired (see the light's above).
+		if (!decal->geometries.erase(A)) {
+			return; // Never paired: the object's layer mask didn't match the decal's cull mask.
 		}
-
 		geom->decals.erase(B);
-		decal->geometries.erase(A);
 
 		if (A->scenario && A->array_index >= 0) {
 			InstanceData &idata = A->scenario->instance_data[A->array_index];
@@ -928,10 +926,11 @@ void RendererSceneCull::instance_set_layer_mask(RID p_instance, uint32_t p_mask)
 		return;
 	}
 
-	// Particles always need to be unpaired. Geometry may need to be unpaired, but only if lights or decals use pairing.
-	// Needs to happen before layer mask changes so we can avoid attempting to unpair something that was never paired.
-	if (instance->base_type == RSE::INSTANCE_PARTICLES ||
-			(((geometry_instance_pair_mask & (1 << RSE::INSTANCE_LIGHT)) || (geometry_instance_pair_mask & (1 << RSE::INSTANCE_DECAL))) && ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK))) {
+	// Particles always need to be unpaired. Geometry too: lights pair with it under every renderer (their shadows),
+	// not only where geometry_instance_pair_mask has lights (tbd: Forward+ kept pairs made under the old layers, so
+	// a light's geometries stopped following its cull mask, and freeing it left the pairs behind: a crash).
+	// Needs to happen before layer mask changes so the pairs are re-made under the new mask.
+	if (instance->base_type == RSE::INSTANCE_PARTICLES || ((1 << instance->base_type) & RSE::INSTANCE_GEOMETRY_MASK)) {
 		_unpair_instance(instance);
 		singleton->_instance_queue_update(instance, false, false);
 	}
