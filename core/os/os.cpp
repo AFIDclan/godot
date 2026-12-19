@@ -35,7 +35,7 @@
 #include "core/io/file_access.h"
 #include "core/io/json.h"
 #include "core/os/midi_driver.h"
-#include "core/version_generated.gen.h"
+#include "core/version.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -438,6 +438,22 @@ void OS::ensure_user_data_dir() {
 	}
 
 	Ref<DirAccess> da = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
+#if defined(WINDOWS_ENABLED) || defined(LINUXBSD_ENABLED) || defined(MACOS_ENABLED)
+	// Exodo: a project's user:// from before the rename (.../Godot/app_userdata/<name>: saves, settings) is copied over
+	// the first time; the old folder is left as it was.
+	const String appname = get_safe_dir_name(GLOBAL_GET("application/config/name"));
+	if (!appname.is_empty() && !bool(GLOBAL_GET("application/config/use_custom_user_dir"))) {
+		const String legacy = get_user_data_dir(exodo_legacy_dir_name(get_godot_dir_name()).path_join("app_userdata").path_join(appname));
+		if (legacy != dd && legacy.is_absolute_path() && DirAccess::exists(legacy)) {
+			da->make_dir_recursive(dd.get_base_dir());
+			if (da->copy_dir(legacy, dd) == OK) {
+				print_line(vformat("User data copied from the pre-Exodo folder %s to %s.", legacy, dd));
+				return;
+			}
+			WARN_PRINT(vformat("Could not copy the user data from %s to %s.", legacy, dd));
+		}
+	}
+#endif
 	Error err = da->make_dir_recursive(dd);
 	ERR_FAIL_COND_MSG(err != OK, vformat("Error attempting to create data dir: %s.", dd));
 }

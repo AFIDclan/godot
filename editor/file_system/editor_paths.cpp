@@ -36,6 +36,8 @@
 #include "core/io/file_access.h"
 #include "core/object/class_db.h"
 #include "core/os/os.h"
+#include "core/templates/hash_set.h"
+#include "core/version.h"
 #include "main/main.h"
 
 EditorPaths *EditorPaths::singleton = nullptr;
@@ -192,6 +194,42 @@ EditorPaths::EditorPaths() {
 	// Validate or create each dir and its relevant subdirectories.
 
 	Ref<DirAccess> dir = DirAccess::create(DirAccess::ACCESS_FILESYSTEM);
+
+	// Exodo: the editor's settings, project list and export templates from before the rename (%APPDATA%\Godot,
+	// ~/.config/godot...) are copied over the first time; the old folders are left as they are (a stock Godot may still
+	// use them). Projects' user data (app_userdata) is copied per project when it is first run (OS::ensure_user_data_dir).
+	if (paths_valid && !self_contained && !dir->dir_exists(config_dir) && !dir->dir_exists(data_dir)) {
+		const String legacy_name = exodo_legacy_dir_name(OS::get_singleton()->get_godot_dir_name());
+		HashSet<String> done;
+		for (const String &pair : { config_path + "|" + config_dir, data_path + "|" + data_dir }) {
+			const String legacy = pair.get_slice("|", 0).path_join(legacy_name);
+			const String target = pair.get_slice("|", 1);
+			if (done.has(legacy) || legacy == target || !dir->dir_exists(legacy)) {
+				continue;
+			}
+			done.insert(legacy);
+			Ref<DirAccess> src = DirAccess::open(legacy);
+			if (src.is_null()) {
+				continue;
+			}
+			dir->make_dir_recursive(target);
+			src->list_dir_begin();
+			for (String name = src->get_next(); !name.is_empty(); name = src->get_next()) {
+				if (name == "." || name == ".." || name == "app_userdata" || name == "cache") {
+					continue;
+				}
+				const String from = legacy.path_join(name);
+				const String to = target.path_join(name);
+				if (src->current_is_dir()) {
+					dir->copy_dir(from, to);
+				} else {
+					dir->copy(from, to);
+				}
+			}
+			src->list_dir_end();
+			print_line(vformat("Editor settings copied from the pre-Exodo folder %s to %s.", legacy, target));
+		}
+	}
 
 	// Data dir.
 	{

@@ -190,6 +190,7 @@ class TemplateModifier {
 
 		Vector<uint8_t> save() const;
 		void load(Ref<FileAccess> p_icon_file);
+		void fill_with_default_icon();
 		void fill_with_godot_blue();
 	};
 

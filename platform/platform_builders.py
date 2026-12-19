@@ -5,6 +5,17 @@ from pathlib import Path
 import methods
 
 
+def export_default_ico_builder(target, source, env):
+    # The engine's own .ico (Exodo), embedded for exports that set no icon of their own.
+    buffer = methods.get_buffer(str(source[0]))
+    with methods.generated_wrapper(str(target[0])) as file:
+        file.write(f"""\
+inline constexpr const unsigned char _default_icon_ico[] = {{
+{methods.format_buffer(buffer, 1)}
+}};
+""")
+
+
 def export_icon_builder(target, source, env):
     src_path = Path(str(source[0]))
     src_name = src_path.stem

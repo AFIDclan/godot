@@ -31,6 +31,7 @@
 #include "template_modifier.h"
 
 #include "core/io/dir_access.h"
+#include "core/io/file_access_memory.h"
 #include "core/io/image.h"
 #include "editor/export/editor_export_preset.h"
 
@@ -280,6 +281,21 @@ void TemplateModifier::GroupIcon::load(Ref<FileAccess> p_icon_file) {
 		icon_entry.image_offset = id++;
 		images.append(image);
 	}
+}
+
+// The engine's icon (platform/windows/godot.ico), for an export that sets none.
+#include "platform/windows/export/default_icon_ico.gen.h"
+
+void TemplateModifier::GroupIcon::fill_with_default_icon() {
+	Ref<FileAccessMemory> fa;
+	fa.instantiate();
+	if (fa->open_custom(_default_icon_ico, sizeof(_default_icon_ico)) == OK) {
+		load(fa);
+		if (!icon_entries.is_empty()) {
+			return;
+		}
+	}
+	fill_with_godot_blue();
 }
 
 void TemplateModifier::GroupIcon::fill_with_godot_blue() {
@@ -553,7 +569,7 @@ TemplateModifier::GroupIcon TemplateModifier::_create_group_icon(const String &p
 
 	Ref<FileAccess> icon_file = FileAccess::open(p_icon_path, FileAccess::READ);
 	if (icon_file.is_null()) {
-		group_icon.fill_with_godot_blue();
+		group_icon.fill_with_default_icon();
 		return group_icon;
 	}
 

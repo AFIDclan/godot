@@ -512,7 +512,7 @@ void AgentMCPServer::_handle_http(Conn &c, const String &p_method, const String 
 		r["protocolVersion"] = proto;
 		r["capabilities"] = caps;
 		r["serverInfo"] = info;
-		r["instructions"] = "The Godot editor of this project, running windowed; the user watches every call in its Agents dock. "
+		r["instructions"] = "The Exodo Engine editor (our fork of Godot 4.7) of this project, running windowed; the user watches every call in its Agents dock. "
 							"Call agent_hello with a short name first. Editor tools edit the open scene through the editor's undo "
 							"history. play starts a game instance (the editor's own binary, debugger attached; game switches go "
 							"in `switches`); game_* tools drive the running game (screenshot, eval, tree, get/set, camera, input, "

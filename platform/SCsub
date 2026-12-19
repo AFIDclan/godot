@@ -14,6 +14,10 @@ env.platform_sources = []
 for platform in env.platform_exporters:
     for path in glob(f"{platform}/export/*.svg"):
         env.CommandNoCache(path.replace(".svg", "_svg.gen.h"), path, env.Run(platform_builders.export_icon_builder))
+    if platform == "windows":
+        env.CommandNoCache(
+            "windows/export/default_icon_ico.gen.h", "windows/godot.ico", env.Run(platform_builders.export_default_ico_builder)
+        )
 
 
 # Register platform-exclusive APIs

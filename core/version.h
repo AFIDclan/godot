@@ -78,6 +78,15 @@
 // Example: "Godot v3.1.4.stable.official.mono.double"
 #define GODOT_VERSION_FULL_NAME GODOT_VERSION_NAME " v" GODOT_VERSION_FULL_BUILD
 
+// Exodo Engine is a fork of Godot Engine (MIT): the credit its licence asks for, shown in the About dialog, the
+// console banner, --version and --help, and the Windows executables' copyright.
+#define EXODO_UPSTREAM_NAME "Godot Engine"
+#define EXODO_UPSTREAM_CREDIT "Exodo is built on Godot Engine (MIT license), (c) 2014-present Godot Engine contributors, (c) 2007-2014 Juan Linietsky, Ariel Manzur."
+// Before Exodo, the engine's data folder (%APPDATA%\Godot, ~/.local/share/godot...): migrated from on first start.
+#define EXODO_LEGACY_DIR_NAME "godot"
+// The legacy folder's name cased like the current one (get_godot_dir_name(): "Exodo" on Windows / macOS, "exodo" elsewhere).
+#define exodo_legacy_dir_name(m_current) (((m_current).is_empty() || !is_ascii_upper_case((m_current)[0])) ? String(EXODO_LEGACY_DIR_NAME) : String(EXODO_LEGACY_DIR_NAME).capitalize())
+
 // Git commit hash, generated at build time in `core/version_hash.gen.cpp`.
 extern const char *const GODOT_VERSION_HASH;
 
