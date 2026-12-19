@@ -58,8 +58,44 @@ Comment: Linux AppStream Metadata File
 Copyright: 2017-2022, Rémi Verschelde
 License: CC0-1.0
 
-Files: misc/logo/*
-Comment: Godot Engine logo
+Files: .github/logo_dark.svg
+ .github/logo_light.svg
+ editor/icons/DefaultProjectIcon.svg
+ editor/icons/Godot.svg
+ editor/icons/GodotFile.svg
+ editor/icons/GodotMonochrome.svg
+ editor/icons/Logo.svg
+ editor/icons/TitleBarLogo.svg
+ main/app_icon.png
+ main/splash.png
+ misc/dist/html/logo.svg
+ misc/dist/macos_template.app/Contents/Resources/icon.icns
+ misc/dist/macos_tools.app/Contents/Resources/GodotLG.icns
+ misc/dist/windows/icon_console.svg
+ misc/logo/*
+ platform/windows/godot.ico
+ platform/windows/godot_console.ico
+Comment: Exodo Engine name, logo and icons
+Copyright: 2026, AFIDclan
+License: All-rights-reserved
+
+Files: misc/dist/apple_embedded_xcode/godot_apple_embedded/Images.xcassets/SplashImage.imageset/splash@2x.png
+ misc/dist/apple_embedded_xcode/godot_apple_embedded/Images.xcassets/SplashImage.imageset/splash@3x.png
+ misc/dist/document_icons/project.svg
+ misc/dist/document_icons/project_extra_small.svg
+ misc/dist/document_icons/project_small.svg
+ misc/dist/macos/GodotLG.icon/Assets/*
+ misc/dist/macos_tools.app/Contents/Resources/Assets.car
+ misc/dist/macos_tools.app/Contents/Resources/Project.icns
+ platform/android/java/app/src/instrumented/assets/icon.svg
+ platform/android/java/app/src/instrumented/assets/.godot/imported/icon.svg-*
+ platform/android/java/editor/src/horizonos/assets/vr_splash.png
+ platform/android/java/editor/src/picoos/assets/vr_splash.png
+ platform/android/java/lib/src/main/res/drawable/splash_icon.webp
+ platform/android/java/lib/src/main/res/mipmap/icon*.webp
+ platform/android/java/lib/src/main/res/mipmap-*/icon*.webp
+ tests/data/images/icon.*
+Comment: Godot Engine logo (the copies left in platforms and files Exodo does not re-brand)
 Copyright: 2017, Andrea Calabró
 License: CC-BY-4.0
 
@@ -684,6 +720,11 @@ Copyright: Meta Platforms, Inc. and affiliates.
 License: BSD-3-clause
 
 
+
+License: All-rights-reserved
+ The Exodo Engine name, logo and icons are (c) AFIDclan, all rights reserved,
+ except to refer to Exodo Engine. They are not covered by the Expat (MIT)
+ license that covers the code.
 
 License: Apache-2.0
                                Apache License

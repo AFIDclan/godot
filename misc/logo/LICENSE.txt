@@ -1,8 +1,9 @@
 Exodo Engine Logo
 
-The Exodo Engine logo and icons in this folder (and the engine's icons in editor/icons, main/, platform/windows/,
-misc/dist/) are the Exodo project's own artwork, drawn from geometry by art/exodo/build_exodo.py in the game
-repository (no fonts). They replaced the Godot Engine logo (Copyright (c) 2017 Andrea Calabró, CC BY 4.0), which
-COPYRIGHT.txt still credits for the copies left elsewhere in the tree.
+The Exodo Engine name, logo and icons are (c) 2026 AFIDclan, all rights reserved, except to refer to Exodo Engine.
+
+This covers the logo and icons in this folder and the engine's icons in editor/icons, main/, platform/windows/ and
+misc/dist/ that replaced Godot's (listed in COPYRIGHT.txt). They are not covered by the MIT license of the code. The
+Godot Engine logo (Copyright (c) 2017 Andrea Calabró, CC BY 4.0) is still used by the files COPYRIGHT.txt lists for it.
 
 Exodo Engine is built on Godot Engine (MIT license): see LICENSE.txt, COPYRIGHT.txt and AUTHORS.md.
