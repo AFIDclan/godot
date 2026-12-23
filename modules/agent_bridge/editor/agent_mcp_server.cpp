@@ -1828,7 +1828,7 @@ void AgentMCPServer::_jobs_tick() {
 			continue;
 		}
 		if (now > j->deadline) {
-			String what = j->wait == "hello" ? String("the game's first frame (still loading? see instances; play with wait false and poll)") : String("the answer");
+			String what = j->wait == "hello" ? String("the game's first frame (still loading? see instances; play with wait false and poll)") : String("the answer (a call runs at the game's next frame: stopped at a debugger break, or in a long load or script? see instances and the editor's debugger). It isn't taken back: it may still run once frames come");
 			_finish_text(id, vformat("timed out after %d s waiting for %s", int((now - j->t0) / 1000), what), true);
 			continue;
 		}

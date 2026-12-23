@@ -28,6 +28,11 @@ do, in any scene, with nothing added per scene. The user watches the agents work
   keys, mouse), wait, monitors (frame / GPU / CPU ms stats, render passes, video memory), record (frames to disk with
   the clock stepped 1/fps, a contact sheet), the log ring (every print and error). Outside the editor it is only a
   registry: nothing listens, nothing is loaded.
+  - **A call runs at the game's next `process_frame`**, in the order the calls came, never where it arrives: with a
+    debugger attached GDScript looks for messages in the middle of scripts (`line_poll`, every 2048 lines), and an eval
+    run there changed the world under the function it interrupted. `process_frame` comes while the tree is paused too. At
+    a debugger break or in a long load there are no frames: the call waits, is answered after, and if the editor gave
+    up on it first (its timeout says so) it still runs. `hello` alone is answered on the spot (it only reads).
   - Coroutines (a snippet that awaits, an async command) come back to C++ as a `GDScriptFunctionState` that nothing
     else holds (the signal it awaits keeps a Callable, not a reference): the bridge holds it (and the snippet's
     instance) until `completed`, else it is freed before it resumes and the call never answers.

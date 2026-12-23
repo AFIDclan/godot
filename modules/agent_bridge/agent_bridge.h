@@ -131,6 +131,10 @@ private:
 		Dictionary args;
 	};
 	LocalVector<Waiting> live_queue;
+	// The game's calls, run at the next process_frame (see _capture): never in the middle of a script.
+	LocalVector<Waiting> game_queue;
+	bool draining = false;
+	void _drain_game_queue();
 	bool _live_turn(const String &p_op, const Dictionary &p_args) const;
 	Viewport *_root() const;
 	Node *_scene() const;

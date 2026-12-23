@@ -807,7 +807,17 @@ Error AgentBridge::_capture(void *p_user, const String &p_msg, const Array &p_ar
 	r_captured = true;
 	if (p_msg == "req") {
 		ERR_FAIL_COND_V(p_args.size() < 3, ERR_INVALID_DATA);
-		self->_handle(p_args[0], p_args[1], p_args[2]);
+		const Waiting w = { p_args[0], p_args[1], p_args[2] };
+		// With a debugger attached GDScript polls it every few thousand lines (line_poll), so a message can arrive in the
+		// middle of any script's function: run there, an eval or a command would change the world under that function.
+		// So a call waits for the next process_frame (sent while the tree is paused too), in the order the calls came.
+		// At a debugger break or in a long load there are no frames: it waits, and is answered after.
+		self->_hook();
+		if (!self->hooked || w.op == "hello") {
+			self->_handle(w.req, w.op, w.args); // (no tree yet: says so; hello only reads)
+		} else {
+			self->game_queue.push_back(w);
+		}
 		return OK;
 	}
 	r_captured = false;
@@ -1501,7 +1511,22 @@ void AgentBridge::_finish_record(Task &p_task) {
 	_reply(p_task.req, r, p_task.log_from);
 }
 
+void AgentBridge::_drain_game_queue() {
+	if (draining) {
+		return;
+	}
+	draining = true;
+	// (only those here now: a call that arrives while one of these runs waits for the next frame)
+	LocalVector<Waiting> calls;
+	SWAP(calls, game_queue);
+	for (const Waiting &w : calls) {
+		_handle(w.req, w.op, w.args);
+	}
+	draining = false;
+}
+
 void AgentBridge::_on_process_frame() {
+	_drain_game_queue(); // (before the tasks: a screenshot asked for since the last frame is taken in this one, as ever)
 	// the live world's calls waiting for their turn, in the order they came
 	for (uint32_t i = 0; i < live_queue.size();) {
 		if (!_live_turn(live_queue[i].op, live_queue[i].args)) {
