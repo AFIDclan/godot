@@ -849,6 +849,23 @@ void WorkerThreadPool::exit_languages_threads() {
 		control_cond_var.wait(lock);
 	}
 
+	// Tasks that ran but nobody waited for are kept until finish(), after the languages are gone. A script's callable
+	// may hold the last reference to its script, whose destructor needs its language: let go of the callables now.
+	// The tasks themselves stay, so that waiting for one later still works. Destroyed out of the lock, since that can
+	// run code that uses this pool; and before RUNLEVEL_EXIT_LANGUAGES, in which adding a task would wait forever.
+	{
+		LocalVector<Callable> leftover;
+		for (KeyValue<TaskID, Task *> &E : tasks) {
+			if (E.value->completed && !E.value->callable.is_null()) {
+				leftover.push_back(E.value->callable);
+				E.value->callable = Callable();
+			}
+		}
+		lock.temp_unlock();
+		leftover.clear();
+		lock.temp_relock();
+	}
+
 	// Wait until all threads have detached from scripting languages.
 	_switch_runlevel(RUNLEVEL_EXIT_LANGUAGES);
 	while (runlevel_data.exit_languages.num_exited_threads != threads.size()) {
