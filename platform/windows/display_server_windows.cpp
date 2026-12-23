@@ -8376,12 +8376,15 @@ DisplayServerWindows::DisplayServerWindows(const String &p_rendering_driver, Dis
 		// This is not done for the editor to prevent importers or resource bakers
 		// from making the system unresponsive.
 		SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-		DWORD index = 0;
-		// EXODO_NO_MMCSS=1 (a measuring switch): the main thread left out of the multimedia scheduler, which drops its threads
-		// to low priority for part of the time when they are busy.
-		HANDLE handle = OS::get_singleton()->has_environment("EXODO_NO_MMCSS") ? nullptr : AvSetMmThreadCharacteristicsW(L"Games", &index);
-		if (handle) {
-			AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
+		// (tbd: the main thread stays out of the multimedia scheduler, where upstream puts it ("Games"): with every core busy that
+		// one holds its threads at the lowest priorities for about a fifth of the time, and the game's frames went over 33 ms.
+		// EXODO_MMCSS=1 puts it back, to compare.)
+		if (OS::get_singleton()->has_environment("EXODO_MMCSS")) {
+			DWORD index = 0;
+			HANDLE handle = AvSetMmThreadCharacteristicsW(L"Games", &index);
+			if (handle) {
+				AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
+			}
 		}
 
 		// This is needed to make sure that background work does not starve the main thread.
