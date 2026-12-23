@@ -11,8 +11,9 @@ from platform_methods import detect_arch, validate_arch
 if TYPE_CHECKING:
     from SCons.Script.SConscript import SConsEnvironment
 
-# To match other platforms
-STACK_SIZE = 8388608
+# (8 MB "to match other platforms" upstream: a script calling itself without end crashed at ~870 calls, ~9.6 KB each, before
+# GDScript's own limits, 1024 and 2048 calls, could report it. Reserved address space only.)
+STACK_SIZE = 24 * 1024 * 1024
 STACK_SIZE_SANITIZERS = 30 * 1024 * 1024
 
 

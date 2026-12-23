@@ -6,6 +6,7 @@
 
 #include "../agent_bridge.h"
 #include "agent_dock.h"
+#include "agent_process.h"
 
 #include "core/config/project_settings.h"
 #include "core/crypto/crypto_core.h"
@@ -1303,7 +1304,7 @@ String AgentMCPServer::_claim_lock(ProcessID p_pid, String &r_owners) {
 			int at = owner.find(" pid=");
 			if (at >= 0) {
 				ProcessID op = owner.substr(at + 5).get_slice(" ", 0).to_int();
-				if (op > 0 && !OS::get_singleton()->is_process_running(op)) {
+				if (op > 0 && !agent_process_alive(op)) { // (OS::is_process_running knows only what this editor started)
 					DirAccess::remove_absolute(path); // (its holder is dead)
 				}
 			}

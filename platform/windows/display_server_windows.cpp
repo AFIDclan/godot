@@ -8377,7 +8377,9 @@ DisplayServerWindows::DisplayServerWindows(const String &p_rendering_driver, Dis
 		// from making the system unresponsive.
 		SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 		DWORD index = 0;
-		HANDLE handle = AvSetMmThreadCharacteristicsW(L"Games", &index);
+		// EXODO_NO_MMCSS=1 (a measuring switch): the main thread left out of the multimedia scheduler, which drops its threads
+		// to low priority for part of the time when they are busy.
+		HANDLE handle = OS::get_singleton()->has_environment("EXODO_NO_MMCSS") ? nullptr : AvSetMmThreadCharacteristicsW(L"Games", &index);
 		if (handle) {
 			AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
 		}

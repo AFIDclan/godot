@@ -98,7 +98,7 @@ of the property it replaces. Picture `save` paths: `res://` / `user://`, absolut
 it waits for the game's hello (its first frame). Each instance has a time cap (`max_seconds`, 1800), can be killed on a
 script error in a project script (`kill_on_script_error`), and is listed with its owner; game tools default to the
 caller's latest instance. A machine-wide run limit: `AGENT_BRIDGE_LOCKS` (lock files, `;`-separated) — each game claims
-a free one (`agent-editor-game ... pid=<n>`; a file whose pid is dead counts as free) and frees it when it ends. The
+a free one (`agent-editor-game ... pid=<n>`; a file whose pid belongs to no process of this machine counts as free) and frees it when it ends. The
 editor's debugger takes at most 4 sessions. Games the user starts with Play are listed too (agent "(the editor's
 Play)") and reachable the same way.
 
