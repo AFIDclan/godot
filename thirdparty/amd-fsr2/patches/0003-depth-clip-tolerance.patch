@@ -1,0 +1,26 @@
+diff --git a/thirdparty/amd-fsr2/shaders/ffx_fsr2_depth_clip.h b/thirdparty/amd-fsr2/shaders/ffx_fsr2_depth_clip.h
+index fa4c975a23..34e2662700 100644
+--- a/thirdparty/amd-fsr2/shaders/ffx_fsr2_depth_clip.h
++++ b/thirdparty/amd-fsr2/shaders/ffx_fsr2_depth_clip.h
+@@ -24,6 +24,12 @@
+ 
+ FFX_STATIC const FfxFloat32 DepthClipBaseScale = 4.0f;
+ 
++// How much larger a step in depth may be than AMD allows before the history behind it is thrown away. At AMD's own value
++// (1) grass seen on a walk loses its history all the time and flickers more; the price is a little more ghosting.
++// 8.86 is what a 72 degree field of view gave while the angle was handed over in degrees by mistake: that look is kept,
++// now the same at every field of view.
++FFX_STATIC const FfxFloat32 DepthClipSeparationTolerance = 8.86f;
++
+ FfxFloat32 ComputeDepthClip(FfxFloat32x2 fUvSample, FfxFloat32 fCurrentDepthSample)
+ {
+     FfxFloat32 fCurrentDepthViewSpace = GetViewSpaceDepth(fCurrentDepthSample);
+@@ -62,7 +68,7 @@ FfxFloat32 ComputeDepthClip(FfxFloat32x2 fUvSample, FfxFloat32 fCurrentDepthSamp
+ 
+                     const FfxFloat32 Ksep = 1.37e-05f;
+                     const FfxFloat32 Kfov = length(fCorner) / length(fCenter);
+-                    const FfxFloat32 fRequiredDepthSeparation = Ksep * Kfov * fHalfViewportWidth * fDepthThreshold;
++                    const FfxFloat32 fRequiredDepthSeparation = DepthClipSeparationTolerance * Ksep * Kfov * fHalfViewportWidth * fDepthThreshold;
+ 
+                     const FfxFloat32 fResolutionFactor = ffxSaturate(length(FfxFloat32x2(RenderSize())) / length(FfxFloat32x2(1920.0f, 1080.0f)));
+                     const FfxFloat32 fPower = ffxLerp(1.0f, 3.0f, fResolutionFactor);

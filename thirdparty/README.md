@@ -45,6 +45,7 @@ Patches:
 
 - `0001-build-fixes.patch` ([GH-81197](https://github.com/godotengine/godot/pull/81197))
 - `0002-godot-fsr2-options.patch` ([GH-81197](https://github.com/godotengine/godot/pull/81197))
+- `0003-depth-clip-tolerance.patch` (ours: history survives larger steps in depth, for grass)
 
 
 ## amd-fsr3
