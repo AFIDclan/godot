@@ -47,6 +47,31 @@ Patches:
 - `0002-godot-fsr2-options.patch` ([GH-81197](https://github.com/godotengine/godot/pull/81197))
 
 
+## amd-fsr3
+
+- Upstream: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+- Version: 3.1.4, from SDK 1.1.4 (c6efa6bf7f2027b3ec94f28578bb5965eabb9e55, 2025)
+- License: MIT
+
+Only the GLSL of the upscaler: what AMD's C++ does around it is in `servers/rendering/renderer_rd/effects/fsr3.cpp`.
+
+Files extracted from upstream source, all put in `shaders`:
+
+- `ffx_common_types.h`, `ffx_core.h`, `ffx_core_glsl.h`, `ffx_core_gpu_common.h`, `ffx_core_gpu_common_half.h`,
+  `ffx_core_portability.h`, `fsr1/ffx_fsr1.h` and `spd/ffx_spd.h` from `sdk/include/FidelityFX/gpu`
+- `ffx_fsr3upscaler_*.h` from `sdk/include/FidelityFX/gpu/fsr3upscaler`, without the ones for HLSL, the debug view and
+  the generated reactive mask
+- `ffx_fsr3upscaler_*_pass.glsl` from `sdk/src/backends/vk/shaders/fsr3upscaler`, without those same two passes
+- `LICENSE.txt` (beside `shaders`)
+
+Patches:
+
+- `0001-build-fixes.patch`: for the shader builder (include paths, `#version`), samplers in a set of their own
+- `0002-correctness-fixes.patch`: the luma history's format, two divisions by zero
+- `0003-godot-fsr3-options.patch`: the reactive mask's limit, motion vectors made from depth where there are none, NaN and
+  infinite pixels stopped at the input, no Lanczos table
+
+
 ## angle
 
 - Upstream: https://chromium.googlesource.com/angle/angle/

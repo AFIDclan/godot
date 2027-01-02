@@ -1,0 +1,35 @@
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
+index 5b4383c..363407f 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_callbacks_glsl.h
+@@ -395,7 +395,7 @@ FfxFloat32x4 SampleHistory(FfxFloat32x2 fUV)
+ #endif
+ 
+ #if defined(FSR3UPSCALER_BIND_UAV_LUMA_HISTORY)
+-layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba8) uniform image2D  rw_luma_history;
++layout (set = 0, binding = FSR3UPSCALER_BIND_UAV_LUMA_HISTORY, rgba16f) uniform image2D  rw_luma_history;
+ 
+ void StoreLumaHistory(FfxInt32x2 iPxPos, FfxFloat32x4 fLumaHistory)
+ {
+diff --git a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity.h b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity.h
+index ae24545..f2749de 100644
+--- a/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity.h
++++ b/thirdparty/amd-fsr3/shaders/ffx_fsr3upscaler_prepare_reactivity.h
+@@ -84,7 +84,7 @@ FfxFloat32 ComputeMotionDivergence(FfxFloat32x2 fUv, FfxFloat32x2 fMotionVector,
+ 
+     const FfxFloat32 fDistanceFactor = MinDividedByMax(fNucleusDepthInMeters, fCurrentDepthInMeters);
+     const FfxFloat32 fVelocityFactor = ffxSaturate(f4KVelocity / 10.0f);
+-    const FfxFloat32 fMotionVectorFieldConfidence = (1.0f - ffxSaturate(fReprojectedVelocity / f4KVelocity)) * fDistanceFactor * fVelocityFactor;
++    const FfxFloat32 fMotionVectorFieldConfidence = (1.0f - ffxSaturate(fReprojectedVelocity / ffxMax(f4KVelocity, FSR3UPSCALER_EPSILON))) * fDistanceFactor * fVelocityFactor;
+ 
+     return fMotionVectorFieldConfidence;
+ }
+@@ -169,7 +169,7 @@ FfxFloat32 ComputeThinFeatureConfidence(FfxInt32x2 iPxPos)
+     FFX_UNROLL
+     for (FfxInt32 iSampleIndex = 1; iSampleIndex < iSampleCount; ++iSampleIndex, ++iBitIndex) {
+ 
+-        const FfxFloat32 fDifference = abs(fSamples[iSampleIndex] - fSamples[iNucleusIndex]) / (fLumaMax - fLumaMin);
++        const FfxFloat32 fDifference = abs(fSamples[iSampleIndex] - fSamples[iNucleusIndex]) / ffxMax(fLumaMax - fLumaMin, FSR3UPSCALER_FP32_MIN);
+ 
+         if (fDifference < fThreshold)
+         {

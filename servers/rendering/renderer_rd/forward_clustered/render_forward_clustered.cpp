@@ -94,6 +94,12 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr2(Rende
 	}
 }
 
+void RenderForwardClustered::RenderBufferDataForwardClustered::ensure_fsr3(RendererRD::FSR3Effect *p_effect) {
+	if (fsr3_context == nullptr) {
+		fsr3_context = p_effect->create_context(render_buffers->get_internal_size(), render_buffers->get_target_size());
+	}
+}
+
 #ifdef METAL_MFXTEMPORAL_ENABLED
 bool RenderForwardClustered::RenderBufferDataForwardClustered::ensure_mfx_temporal(RendererRD::MFXTemporalEffect *p_effect) {
 	if (mfx_temporal_context == nullptr) {
@@ -131,6 +137,11 @@ void RenderForwardClustered::RenderBufferDataForwardClustered::free_data() {
 	if (fsr2_context) {
 		memdelete(fsr2_context);
 		fsr2_context = nullptr;
+	}
+
+	if (fsr3_context) {
+		memdelete(fsr3_context);
+		fsr3_context = nullptr;
 	}
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -1820,12 +1831,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	enum {
 		SCALE_NONE,
 		SCALE_FSR2,
+		SCALE_FSR3,
 		SCALE_MFX,
 	} scale_type = SCALE_NONE;
 
 	switch (rb->get_scaling_3d_mode()) {
 		case RSE::VIEWPORT_SCALING_3D_MODE_FSR2:
 			scale_type = SCALE_FSR2;
+			break;
+		case RSE::VIEWPORT_SCALING_3D_MODE_FSR3:
+			scale_type = SCALE_FSR3;
 			break;
 		case RSE::VIEWPORT_SCALING_3D_MODE_METALFX_TEMPORAL:
 #ifdef METAL_MFXTEMPORAL_ENABLED
@@ -2551,6 +2566,47 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 				params.reprojection = (correction * prev_proj) * prev_transform.affine_inverse() * cur_transform * (correction * cur_proj).inverse();
 
 				fsr2_effect->upscale(params);
+			}
+
+			RD::get_singleton()->draw_command_end_label();
+		} else if (scale_type == SCALE_FSR3) {
+			rb_data->ensure_fsr3(fsr3_effect);
+
+			RD::get_singleton()->draw_command_begin_label("FSR3");
+			RENDER_TIMESTAMP("FSR3");
+
+			const RenderSceneDataRD *scene_data = p_render_data->scene_data;
+
+			// Nobody tells the engine when the camera cuts to another view, so a turn or a move that no camera makes
+			// within one frame is taken for one: what the history holds then has nothing to do with the new picture.
+			const Vector3 cur_forward = scene_data->cam_transform.basis.get_column(Vector3::AXIS_Z).normalized();
+			const Vector3 prev_forward = scene_data->prev_cam_transform.basis.get_column(Vector3::AXIS_Z).normalized();
+			const bool camera_cut = cur_forward.dot(prev_forward) < 0.7f || scene_data->cam_transform.origin.distance_squared_to(scene_data->prev_cam_transform.origin) > 20.0f * 20.0f;
+
+			Projection correction;
+			correction.set_depth_correction(true, true, false);
+
+			for (uint32_t v = 0; v < rb->get_view_count(); v++) {
+				RendererRD::FSR3Effect::Parameters params;
+				params.context = rb_data->get_fsr3_context();
+				params.color = rb->get_internal_texture(v);
+				params.depth = rb->get_depth_texture(v);
+				params.velocity = rb->get_velocity_buffer(false, v);
+				params.reactive = rb->get_internal_texture_reactive(v);
+				params.output = rb->get_upscaled_texture(v);
+				params.z_near = scene_data->z_near;
+				params.z_far = scene_data->z_far;
+				params.tan_half_fov = scene_data->cam_projection.get_viewport_half_extents() / scene_data->z_near;
+				params.jitter = scene_data->taa_jitter * Vector2(rb->get_internal_size()) * 0.5f;
+				params.delta_time = float(time_step);
+				if (p_render_data->environment.is_valid()) {
+					params.exposure = environment_get_exposure(p_render_data->environment);
+				}
+				params.sharpness = CLAMP(1.0f - (rb->get_fsr_sharpness() / 2.0f), 0.0f, 1.0f);
+				params.reset_accumulation = camera_cut;
+				params.reprojection = (correction * scene_data->prev_cam_projection) * scene_data->prev_cam_transform.affine_inverse() * scene_data->cam_transform * (correction * scene_data->cam_projection).inverse();
+
+				fsr3_effect->upscale(params);
 			}
 
 			RD::get_singleton()->draw_command_end_label();
@@ -5383,6 +5439,7 @@ RenderForwardClustered::RenderForwardClustered() {
 
 	taa = memnew(RendererRD::TAA);
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
+	fsr3_effect = memnew(RendererRD::FSR3Effect);
 	ss_effects = memnew(RendererRD::SSEffects);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
@@ -5404,6 +5461,11 @@ RenderForwardClustered::~RenderForwardClustered() {
 	if (fsr2_effect) {
 		memdelete(fsr2_effect);
 		fsr2_effect = nullptr;
+	}
+
+	if (fsr3_effect) {
+		memdelete(fsr3_effect);
+		fsr3_effect = nullptr;
 	}
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
